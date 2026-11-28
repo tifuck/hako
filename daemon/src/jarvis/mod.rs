@@ -9,14 +9,16 @@ pub mod actions;
 pub mod apps;
 pub mod intent;
 
+use crate::drivers::EventTx;
 use actions::{Actions, Env};
 use hako_core::ipc::Method;
 use hako_core::jarvis::{duration_words, Action};
+use hako_core::protocol::AdapterEvent;
 use hako_core::voice::{CommandOutcome, VoiceFile, SAMPLE_RATE};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime};
@@ -551,9 +553,11 @@ pub struct Runner {
 }
 
 impl Runner {
-    /// `mic_muted` is kept current while the ear listens.
-    pub fn start(env: Box<dyn Env>, mic_muted: Arc<AtomicBool>) -> Self {
+    /// `mic_muted` is kept current while the ear listens; a runner that
+    /// crashed or never started is reported once on `events`.
+    pub fn start(env: Box<dyn Env>, mic_muted: Arc<AtomicBool>, events: EventTx) -> Self {
         let (tx, rx) = mpsc::channel();
+        let crashed = events.clone();
         let spawned = std::thread::Builder::new()
             .name("hako-jarvis".into())
             .spawn(move || {
@@ -563,16 +567,27 @@ impl Runner {
                     error!(
                         "jarvis: the command runner crashed; commands are off until hakod restarts"
                     );
+                    let _ = crashed.send(AdapterEvent::Error {
+                        device: None,
+                        message: "Jarvis: the command runner crashed; restart hakod".into(),
+                    });
                 }
             });
         if let Err(e) = spawned {
             warn!("jarvis: cannot start its thread: {e}");
+            let _ = events.send(AdapterEvent::Error {
+                device: None,
+                message: format!("Jarvis: the command runner could not start: {e}"),
+            });
         }
         Self { tx }
     }
 
     pub fn send(&self, msg: RunnerIn) {
-        let _ = self.tx.send(msg);
+        // Its death was reported when it happened.
+        if self.tx.send(msg).is_err() {
+            debug!("jarvis: the command runner is not running");
+        }
     }
 }
 
@@ -613,8 +628,31 @@ fn run(brain: &mut Brain, rx: &mpsc::Receiver<RunnerIn>, mic_muted: &AtomicBool)
 // ---------------------------------------------------------------------------
 // The real environment.
 
-/// Tools Jarvis waits for (wpctl, dbus-send) get this long.
+/// Tools Jarvis waits for (wpctl, dbus-send, launchers) get this long.
 const TOOL_WAIT: Duration = Duration::from_secs(5);
+
+/// Start `argv` (output ignored): its exit status once it ends.
+fn start(argv: &[String]) -> Result<mpsc::Receiver<std::io::Result<ExitStatus>>, String> {
+    let (program, args) = argv.split_first().ok_or("nothing to run")?;
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Its own process group: a signal to hakod's group does not reach it.
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("cannot run {program}: {e}"))?;
+    let (exited, status) = mpsc::channel();
+    // Reaped when it exits, so no zombie stays behind.
+    let _ = std::thread::Builder::new()
+        .name("hako-jarvis-child".into())
+        .spawn(move || {
+            let _ = exited.send(child.wait());
+        });
+    Ok(status)
+}
 
 pub struct RealEnv {
     pub hub: HubTx,
@@ -637,22 +675,17 @@ impl Env for RealEnv {
     }
 
     fn spawn(&mut self, argv: &[String]) -> Result<(), String> {
-        let (program, args) = argv.split_first().ok_or("nothing to run")?;
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        // Its own process group: a signal to hakod's group does not reach it.
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("cannot run {program}: {e}"))?;
-        // Reaped when it exits, so no zombie stays behind.
-        let _ = std::thread::Builder::new()
-            .name("hako-jarvis-child".into())
-            .spawn(move || child.wait());
-        Ok(())
+        start(argv).map(drop)
+    }
+
+    fn launch(&mut self, argv: &[String]) -> Result<(), String> {
+        // Not `run`: the program it starts inherits its stdout and would
+        // hold a captured pipe open until it exits.
+        match start(argv)?.recv_timeout(TOOL_WAIT) {
+            Ok(Ok(status)) if !status.success() => Err(format!("{} failed: {status}", argv[0])),
+            // Done, or still running (a launcher that waits for its program).
+            _ => Ok(()),
+        }
     }
 
     fn notify(&mut self, summary: &str, body: &str) {
@@ -816,6 +849,9 @@ mod tests {
         fn spawn(&mut self, argv: &[String]) -> Result<(), String> {
             self.0.lock().unwrap().spawn(argv)
         }
+        fn launch(&mut self, argv: &[String]) -> Result<(), String> {
+            self.0.lock().unwrap().launch(argv)
+        }
         fn notify(&mut self, summary: &str, body: &str) {
             self.0.lock().unwrap().notify(summary, body)
         }
@@ -825,6 +861,62 @@ mod tests {
         fn apps(&mut self) -> Vec<apps::App> {
             self.0.lock().unwrap().apps()
         }
+    }
+
+    /// Every effect panics: a bug in the runner.
+    struct Crash;
+
+    impl Env for Crash {
+        fn hub(&mut self, _: HubReq) -> Result<Value, String> {
+            panic!("hub")
+        }
+        fn run(&mut self, _: &[String]) -> Result<String, String> {
+            panic!("run")
+        }
+        fn spawn(&mut self, _: &[String]) -> Result<(), String> {
+            panic!("spawn")
+        }
+        fn launch(&mut self, _: &[String]) -> Result<(), String> {
+            panic!("launch")
+        }
+        fn notify(&mut self, _: &str, _: &str) {
+            panic!("notify")
+        }
+        fn voice(&mut self, _: JarvisOut) {
+            panic!("voice")
+        }
+        fn apps(&mut self) -> Vec<apps::App> {
+            panic!("apps")
+        }
+    }
+
+    #[test]
+    fn a_crashed_runner_is_reported_once() {
+        use tokio::sync::broadcast::{self, error::TryRecvError};
+        let (events, mut rx) = broadcast::channel(4);
+        let runner = Runner::start(Box::new(Crash), Arc::default(), events);
+        runner.send(RunnerIn::Heard {
+            kind: Listen::Push,
+            text: "volume 30".into(),
+            file: Box::default(),
+        });
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut next = || loop {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                got => break got,
+            }
+        };
+        let event = next();
+        assert!(
+            matches!(&event, Ok(AdapterEvent::Error { device: None, message }) if message.contains("crashed")),
+            "{event:?}"
+        );
+        // The thread ended without another report; what it is sent now is dropped.
+        assert!(matches!(next(), Err(TryRecvError::Closed)));
+        runner.send(RunnerIn::Listening(true));
     }
 
     fn outcomes(s: &Shared) -> Vec<(Option<String>, bool, String)> {

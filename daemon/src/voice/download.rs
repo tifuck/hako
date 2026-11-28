@@ -70,7 +70,7 @@ impl Download {
         quant: String,
         files: Vec<Fetch>,
         done: impl FnOnce(Result<bool, String>) + Send + 'static,
-    ) -> Self {
+    ) -> Result<Self> {
         let main = files.last().cloned().expect("a download has a file");
         let stop = Arc::new(AtomicU8::new(RUN));
         let thread = std::thread::Builder::new()
@@ -92,17 +92,22 @@ impl Download {
                             }
                         }
                     }
+                    // Stopped after the last file: `done` does nothing more
+                    // with it (no extracting).
+                    if result == Ok(true) && stop.load(Ordering::Relaxed) != RUN {
+                        result = Ok(false);
+                    }
                     done(result);
                 }
             })
-            .ok();
-        Self {
+            .context("cannot start the download thread")?;
+        Ok(Self {
             id,
             quant,
             main,
             stop,
-            thread,
-        }
+            thread: Some(thread),
+        })
     }
 
     /// Bytes of the model file so far.
@@ -113,12 +118,11 @@ impl Download {
             .min(self.main.size)
     }
 
-    /// Stop curl and delete the `.part`. Blocking (briefly).
+    /// Stop curl and delete the `.part`. Never waits for the thread: its
+    /// late outcome has a stale generation.
     pub fn cancel(mut self) {
         self.stop.store(CANCEL, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.thread = None;
         let _ = std::fs::remove_file(self.main.part());
     }
 }
@@ -180,40 +184,51 @@ fn fetch(f: &Fetch, stop: &AtomicU8) -> Result<bool> {
     }
     if have != f.size {
         info!("voice: downloading {}", f.url);
-        let mut child = curl(f)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("cannot run curl")?;
-        let status = loop {
-            let why = stop.load(Ordering::Relaxed);
-            if why != RUN {
-                let _ = child.kill();
-                let _ = child.wait();
-                if why == CANCEL {
-                    let _ = std::fs::remove_file(&part);
+        let mut restarted = false;
+        loop {
+            let mut child = curl(f)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .context("cannot run curl")?;
+            let status = loop {
+                let why = stop.load(Ordering::Relaxed);
+                if why != RUN {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if why == CANCEL {
+                        let _ = std::fs::remove_file(&part);
+                    }
+                    return Ok(false);
                 }
-                return Ok(false);
+                // curl before 8.4 checks `--max-filesize` only against the size
+                // the server announces.
+                if std::fs::metadata(&part).is_ok_and(|m| m.len() > f.size) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&part);
+                    bail!("the server sent more than {} bytes", f.size);
+                }
+                if let Some(status) = child.try_wait()? {
+                    break status;
+                }
+                std::thread::sleep(POLL);
+            };
+            if status.success() {
+                break;
             }
-            // curl before 8.4 checks `--max-filesize` only against the size
-            // the server announces.
-            if std::fs::metadata(&part).is_ok_and(|m| m.len() > f.size) {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = std::fs::remove_file(&part);
-                bail!("the server sent more than {} bytes", f.size);
-            }
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            std::thread::sleep(POLL);
-        };
-        if !status.success() {
             let mut err = String::new();
             if let Some(mut e) = child.stderr.take() {
                 use std::io::Read;
                 let _ = e.read_to_string(&mut err);
+            }
+            // The same `.part` would fail every retry the same way.
+            if !restarted && cannot_resume(status.code(), &err) {
+                warn!("voice: {} cannot be resumed; starting over", f.url);
+                let _ = std::fs::remove_file(&part);
+                restarted = true;
+                continue;
             }
             bail!("download failed: {}", err.trim());
         }
@@ -228,9 +243,20 @@ fn fetch(f: &Fetch, stop: &AtomicU8) -> Result<bool> {
         let _ = std::fs::remove_file(&part);
         bail!("checksum mismatch: the download is not the pinned file");
     }
+    // Stopped while hashing: not moved into place (a cancel deleted the
+    // `.part`, or a new download of the same file may be writing it).
+    if stop.load(Ordering::Relaxed) != RUN {
+        return Ok(false);
+    }
     std::fs::rename(&part, &f.dest).with_context(|| format!("rename to {}", f.dest.display()))?;
     info!("voice: downloaded {}", f.dest.display());
     Ok(true)
+}
+
+/// curl could not resume a `.part`: the server ignores ranges (exit 33) or
+/// refuses this one (HTTP 416, exit 22 with `--fail`).
+fn cannot_resume(code: Option<i32>, stderr: &str) -> bool {
+    code == Some(33) || (code == Some(22) && stderr.contains("416"))
 }
 
 /// Every member of a `tar -t` listing lies inside `dir/` (no absolute
@@ -377,7 +403,8 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let dl = Download::start("m".into(), "Q8_0".into(), files, move |r| {
             let _ = tx.send(r);
-        });
+        })
+        .unwrap();
         let r = rx.recv_timeout(Duration::from_secs(30)).unwrap();
         drop(dl);
         r
@@ -422,6 +449,38 @@ mod tests {
         let small = Fetch { size: 5, ..f };
         assert!(run(vec![small.clone()]).is_err());
         assert!(!small.dest.exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_part_that_cannot_resume_starts_over() {
+        assert!(cannot_resume(Some(33), ""));
+        assert!(cannot_resume(
+            Some(22),
+            "curl: (22) The requested URL returned error: 416"
+        ));
+        assert!(!cannot_resume(
+            Some(22),
+            "curl: (22) The requested URL returned error: 404"
+        ));
+        assert!(!cannot_resume(Some(28), "timed out"));
+    }
+
+    /// A cancel while the file is hashed: it is not renamed into place.
+    #[test]
+    fn a_stop_before_the_rename_keeps_the_file_out() {
+        let d = dir("stop");
+        let (url, sum) = served(&d, b"model");
+        let f = Fetch {
+            url,
+            size: 5,
+            sha256: sum,
+            dest: d.join("model.gguf"),
+        };
+        // A complete `.part` is only hashed: the stop is seen after that.
+        std::fs::write(f.part(), b"model").unwrap();
+        assert!(!fetch(&f, &AtomicU8::new(CANCEL)).unwrap());
+        assert!(!f.dest.exists());
         let _ = std::fs::remove_dir_all(d);
     }
 

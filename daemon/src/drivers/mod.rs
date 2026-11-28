@@ -33,6 +33,7 @@ use hako_core::catalog::{ControlKind, SettingKey, SettingMeta, SettingValue, Set
 use hako_core::config::{get_setting, merge_setting, ConfigPaths};
 use hako_core::device::{DeviceId, DeviceKind, DeviceSnapshot};
 use hako_core::protocol::AdapterEvent;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 use tracing::warn;
@@ -168,6 +169,7 @@ const FALLBACK_VENDORS: &[(u16, &str)] = &[(0x046d, "Logitech HID++ devices not 
 pub fn fallback_model(nodes: &[&HidDeviceInfo]) -> Option<&'static Model> {
     // (model, accepted by the generic probe only)
     static SEEN: Mutex<Vec<(&'static Model, bool)>> = Mutex::new(Vec::new());
+    static CRASHED: Mutex<Vec<(u16, u16, usize)>> = Mutex::new(Vec::new());
     let first = nodes.first()?;
     let (vid, pid) = (first.vendor_id, first.product_id);
     let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
@@ -177,11 +179,8 @@ pub fn fallback_model(nodes: &[&HidDeviceInfo]) -> Option<&'static Model> {
     if let Some(i) = cached.filter(|&i| !seen[i].1) {
         return Some(seen[i].0);
     }
-    let Some((n, fb)) = FALLBACKS
-        .iter()
-        .enumerate()
-        .find_map(|(n, probe)| probe(nodes).map(|fb| (n, fb)))
-    else {
+    let mut crashed = CRASHED.lock().unwrap_or_else(|p| p.into_inner());
+    let Some((n, fb)) = first_probe(FALLBACKS, nodes, &mut crashed) else {
         return cached.map(|i| seen[i].0);
     };
     let generic = n == FALLBACKS.len() - 1;
@@ -202,6 +201,31 @@ pub fn fallback_model(nodes: &[&HidDeviceInfo]) -> Option<&'static Model> {
         None => seen.push((model, generic)),
     }
     Some(model)
+}
+
+/// The first of `probes` that accepts `nodes`, with its index. A probe that
+/// panics is logged once and, for that VID:PID, never run again (`crashed`:
+/// vendor, product, probe index): the probes after it still get the device.
+fn first_probe(
+    probes: &[Probe],
+    nodes: &[&HidDeviceInfo],
+    crashed: &mut Vec<(u16, u16, usize)>,
+) -> Option<(usize, Fallback)> {
+    let first = nodes.first()?;
+    let (vid, pid) = (first.vendor_id, first.product_id);
+    probes.iter().enumerate().find_map(|(n, probe)| {
+        if crashed.contains(&(vid, pid, n)) {
+            return None;
+        }
+        match catch_unwind(AssertUnwindSafe(|| probe(nodes))) {
+            Ok(fb) => fb.map(|fb| (n, fb)),
+            Err(_) => {
+                warn!("{vid:04x}:{pid:04x}: runtime probe {n} crashed; not asked about this device again until hakod restarts");
+                crashed.push((vid, pid, n));
+                None
+            }
+        }
+    })
 }
 
 /// Every vendor's model table, in discovery order.
@@ -710,6 +734,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_crashing_probe_is_skipped_once_and_for_good() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CRASHES: AtomicUsize = AtomicUsize::new(0);
+        fn crash(_: &[&HidDeviceInfo]) -> Option<Fallback> {
+            CRASHES.fetch_add(1, Ordering::SeqCst);
+            panic!("probe bug");
+        }
+        fn accept(_: &[&HidDeviceInfo]) -> Option<Fallback> {
+            Some(Fallback {
+                kind: DeviceKind::Other,
+                name: "Lamp".into(),
+                open: |_, _| Ok(Vec::new()),
+            })
+        }
+        let node = HidDeviceInfo {
+            path: "/dev/hidraw0".into(),
+            vendor_id: 0x1d50,
+            product_id: 0x6a6b,
+            interface: None,
+            uniq: String::new(),
+            bus: crate::hid::BUS_USB,
+            name: String::new(),
+            sys: "/sys/nonexistent".into(),
+        };
+        let mut crashed = Vec::new();
+        for _ in 0..3 {
+            let (n, fb) = first_probe(&[crash, accept], &[&node], &mut crashed).unwrap();
+            assert_eq!((n, fb.name.as_str()), (1, "Lamp"));
+        }
+        assert_eq!(CRASHES.load(Ordering::SeqCst), 1);
+        assert_eq!(crashed, [(0x1d50, 0x6a6b, 0)]);
     }
 
     #[test]

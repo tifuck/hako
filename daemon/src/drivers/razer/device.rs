@@ -38,7 +38,7 @@ use hako_core::catalog::{
 use hako_core::config::{get_setting, merge_setting, ConfigPaths};
 use hako_core::device::{BatteryState, DeviceId, DeviceSnapshot};
 use std::time::{Duration, Instant};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 const STORE: u8 = NOSTORE;
 const BATTERY_POLL: Duration = Duration::from_secs(30);
@@ -59,6 +59,19 @@ const DEFAULT_STAGES: [u16; MAX_DPI_STAGES] = [400, 800, 1600, 3200, 6400];
 /// Why a model without storable lighting or stages gets no save mode.
 const NOTHING_STORABLE: &str =
     "no setting with a confirmed storage byte (DPI byte disputed; poll rate and idle have none)";
+
+/// The device answered but refused the command (status failure / not
+/// supported): a retry will not change it, and the device is there.
+#[derive(Debug)]
+struct Refused(anyhow::Error);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
 
 /// Where the feature reports go: the hidraw node, or a fake in tests.
 trait Feature: Send {
@@ -152,16 +165,24 @@ impl RazerAdapter {
     /// Called on open and whenever a wireless link comes back.
     fn connect(&mut self) {
         self.last_poll = Instant::now();
+        let mut errs = Vec::new();
         if self.spec.battery != Battery::None {
-            self.link_up = self.read_battery().is_ok();
-            if !self.link_up {
-                self.last_error = Some(NO_LINK.into());
-                return;
+            if let Err(e) = self.read_battery() {
+                // Only a device that does not answer is away, not one that
+                // refuses the battery query.
+                if !e.is::<Refused>() {
+                    debug!("{} battery: {e:#}", self.spec.name);
+                    self.link_up = false;
+                    self.last_error = Some(NO_LINK.into());
+                    return;
+                }
+                warn!("{} battery: {e:#}", self.spec.name);
+                errs.push(format!("battery: {e:#}"));
             }
-        } else {
-            self.link_up = true;
         }
-        self.last_error = self.apply_all();
+        self.link_up = true;
+        errs.extend(self.apply_all());
+        self.last_error = (!errs.is_empty()).then(|| errs.join("; "));
     }
 
     /// OpenRazer razer_send_payload: SET, wait, GET, check; retried while the
@@ -191,7 +212,7 @@ impl RazerAdapter {
             match p::check_response(&req, &resp) {
                 Ok(()) => return Ok(resp),
                 // Failure / not supported will not change on retry.
-                Err(e) if matches!(resp[0], 0x03 | 0x05) => return Err(e),
+                Err(e) if matches!(resp[0], 0x03 | 0x05) => return Err(Refused(e).into()),
                 Err(e) => last = e,
             }
         }
@@ -202,11 +223,20 @@ impl RazerAdapter {
         self.transact(txn, cmd).map(drop)
     }
 
+    /// Level, then charging: a refused charging query reads as not charging.
+    /// An error holding [`Refused`] means the device answered.
     fn read_battery(&mut self) -> Result<()> {
         let txn = self.link.txn(Family::Battery);
         let level = p::parse_battery(&self.transact(txn, p::get_battery())?);
         let charging = self.spec.battery == Battery::Rechargeable
-            && p::parse_charging(&self.transact(txn, p::get_charging())?);
+            && match self.transact(txn, p::get_charging()) {
+                Ok(resp) => p::parse_charging(&resp),
+                Err(e) if e.is::<Refused>() => {
+                    debug!("{} charging state: {e:#}", self.spec.name);
+                    false
+                }
+                Err(e) => return Err(e),
+            };
         self.battery = Some((level, charging));
         Ok(())
     }
@@ -854,6 +884,7 @@ impl DeviceAdapter for RazerAdapter {
         }
         self.last_error = None;
         self.persist()
+            .map_err(|e| anyhow!("applied, but not saved: {e:#}"))
     }
 
     fn set_many(&mut self, values: &[(SettingKey, SettingValue)]) -> Result<()> {
@@ -875,10 +906,12 @@ impl DeviceAdapter for RazerAdapter {
         if self.link_up {
             self.last_poll = Instant::now();
             if let Err(e) = self.read_battery() {
-                debug!("{} battery: {e}", self.spec.name);
-                self.link_up = false;
+                debug!("{} battery: {e:#}", self.spec.name);
                 self.battery = None;
-                self.last_error = Some(NO_LINK.into());
+                if !e.is::<Refused>() {
+                    self.link_up = false;
+                    self.last_error = Some(NO_LINK.into());
+                }
             }
         } else {
             // Link back: restore volatile state the device lost while off.
@@ -1063,6 +1096,9 @@ mod tests {
         busy_reads: u8,
         /// Answer this (class, cmd) with failure (0x03), keeping nothing.
         fail: Option<(u8, u8)>,
+        /// Answer everything with timeout (0x04), as a dongle whose device
+        /// sleeps.
+        asleep: bool,
     }
 
     impl Fake {
@@ -1090,9 +1126,9 @@ mod tests {
                 resp[0] = 0x01;
                 return resp;
             }
-            if self.fail == Some((class, cmd)) {
+            if self.fail == Some((class, cmd)) || self.asleep {
                 let mut resp = *req;
-                resp[0] = 0x03;
+                resp[0] = if self.asleep { 0x04 } else { 0x03 };
                 return resp;
             }
             let out = match (class, cmd) {
@@ -1452,6 +1488,46 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.to_string(), NO_LINK);
         assert!(fake.lock().unwrap().sent.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Only a device that does not answer is away: a refused charging query
+    /// reads as not charging, a refused level query is shown, and both keep
+    /// the link up so changes go through.
+    #[test]
+    fn refused_battery_query_keeps_the_link() {
+        let root = std::env::temp_dir().join(format!("hako-razer-link-{}", std::process::id()));
+        let fake = std::sync::Arc::new(std::sync::Mutex::new(Fake {
+            asleep: true,
+            ..Fake::new()
+        }));
+        // DeathAdder V2 Pro: rechargeable.
+        let mut a = fake_adapter(0x007c, &fake, &root);
+        a.link_up = false;
+        a.connect();
+        assert!(!a.link_up);
+        assert_eq!(a.last_error.as_deref(), Some(NO_LINK));
+
+        let mut f = fake.lock().unwrap();
+        f.asleep = false;
+        f.fail = Some((0x07, 0x84));
+        drop(f);
+        a.connect();
+        assert!(a.link_up);
+        assert_eq!(a.battery.map(|(_, charging)| charging), Some(false));
+        assert_eq!(a.last_error, None);
+        a.set(SettingKey::Brightness, SettingValue::Int(40))
+            .unwrap();
+
+        fake.lock().unwrap().fail = Some((0x07, 0x80));
+        a.link_up = false;
+        a.connect();
+        assert!(a.link_up);
+        let err = a.last_error.clone().unwrap();
+        assert!(err.starts_with("battery: razer command failed"), "{err}");
+        a.last_poll -= BATTERY_POLL;
+        a.tick().unwrap();
+        assert!(a.link_up);
         let _ = std::fs::remove_dir_all(root);
     }
 

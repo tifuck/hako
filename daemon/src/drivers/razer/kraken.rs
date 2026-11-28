@@ -393,6 +393,7 @@ impl DeviceAdapter for KrakenAdapter {
             self.kraken.pids[0],
             &self.settings,
         )
+        .map_err(|e| anyhow!("applied, but not saved: {e:#}"))
     }
 
     fn set_many(&mut self, values: &[(SettingKey, SettingValue)]) -> Result<()> {
@@ -1122,6 +1123,7 @@ impl DeviceAdapter for BlackShark2023Adapter {
             bs23_canonical(self.id.product_id),
             &self.settings,
         )
+        .map_err(|e| anyhow!("applied, but not saved: {e:#}"))
     }
 
     fn tick(&mut self) -> Result<()> {

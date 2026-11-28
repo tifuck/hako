@@ -429,9 +429,22 @@ impl DeviceAdapter for HeadsetAdapter {
             anyhow::bail!("{} is not linked to the dongle", self.spec.name);
         }
         let before = self.settings.clone();
+        let led_before = self.led_on;
         merge_setting(&mut self.settings, key, value);
-        if let Err(e) = self.apply(key) {
+        // Sidetone on, then its level: the switch may land without the level.
+        let two_steps = key == SettingKey::MicSideTone
+            && get_setting(&self.settings, key).and_then(|v| v.as_int()) > Some(0);
+        if let Err(mut e) = self.apply(key) {
             self.settings = before;
+            // The first of two writes may have landed (the sidetone switch;
+            // the lighting switch did if `led_on` moved): put the old values back.
+            if two_steps || self.led_on != led_before {
+                if let Err(re) = self.apply(key) {
+                    e = anyhow::anyhow!(
+                        "{e:#}; restoring the previous value also failed ({re:#}), the headset may hold part of the change"
+                    );
+                }
+            }
             self.last_error = Some(e.to_string());
             return Err(e);
         }

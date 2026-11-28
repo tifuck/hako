@@ -249,12 +249,13 @@ fn battery(percent: Option<u8>, charging: bool) -> BatteryState {
 }
 
 /// By cable the level is not a state of charge until it reaches 100: the
-/// vendor tool shows "Charging" below that (vole §13).
+/// vendor tool shows "Charging" below that (vole §13). Above 100 (0xFF and
+/// the like) is no reading, not a full battery.
 fn cable_battery(raw: u8) -> BatteryState {
-    if raw >= 100 {
-        battery(Some(100), false)
-    } else {
-        battery(None, true)
+    match raw {
+        100 => battery(Some(100), false),
+        0..=99 => battery(None, true),
+        _ => battery(None, false),
     }
 }
 
@@ -792,6 +793,7 @@ mod tests {
         assert_eq!(ev(&[2, 0, 0, 0, 4, 0, 0, 0]), None);
         assert_eq!(cable_battery(55), battery(None, true));
         assert_eq!(cable_battery(100), battery(Some(100), false));
+        assert_eq!(cable_battery(0xff), battery(None, false));
     }
 
     /// A block with vole's factory defaults: 400/800/1600/3200, 4 stages,

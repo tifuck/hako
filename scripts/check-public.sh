@@ -11,11 +11,14 @@ hit() {
 }
 skip=(-path ./.git -prune -o -path ./target -prune -o -path ./.publish -prune -o -path ./vendor-re -prune -o)
 
-while IFS= read -r f; do hit "forbidden file: $f"; done < <(find . "${skip[@]}" -type f \( \
+# find's exit status is checked: a directory it could not read was not scanned.
+found=$(find . "${skip[@]}" -type f \( \
   -name '.env*' -o -name '*.pem' -o -name '*.key' -o -name '*.p12' -o -name '*.pfx' \
   -o -name 'id_rsa*' -o -name 'id_ed25519*' -o -name '*.log' -o -name '*.sqlite*' \
-  -o -name '.netrc' -o -name 'credentials*' \) -print)
-while IFS= read -r f; do hit "file over 2 MiB: $f"; done < <(find . "${skip[@]}" -type f -size +2M -print)
+  -o -name '.netrc' -o -name 'credentials*' \) -print) || hit "find failed scanning for forbidden files"
+while IFS= read -r f; do [ -z "$f" ] || hit "forbidden file: $f"; done <<<"$found"
+found=$(find . "${skip[@]}" -type f -size +2M -print) || hit "find failed scanning for large files"
+while IFS= read -r f; do [ -z "$f" ] || hit "file over 2 MiB: $f"; done <<<"$found"
 
 patterns=(
   '/home/[A-Za-z0-9._-]+'

@@ -44,7 +44,7 @@ pub(super) fn handshake() -> Cmd {
 }
 
 /// The custom colour index (the eighth palette entry).
-const CUSTOM: u8 = 7;
+pub(super) const CUSTOM: u8 = 7;
 
 /// Output report of the palette: id 0, 24 colour bytes, zero fill.
 pub(super) fn palette_report(rgb: [u8; 3]) -> [u8; 33] {

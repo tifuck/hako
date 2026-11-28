@@ -175,19 +175,31 @@ impl Transport {
     /// OpenRazer razer_send_payload: SET request, short wait, GET response,
     /// then require matching class/cmd and status busy (0x01) or ok (0x02);
     /// a read answered busy is read again a few times (`check_response`).
+    /// A reply for another class/cmd (a stale GET_REPORT) sends the request
+    /// again, up to three times in all, as `device.rs` does.
     fn transact(&mut self, report: &[u8; 90]) -> Result<[u8; 90]> {
-        self.set_feature(report)?;
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        let mut resp = self.get_feature()?;
-        for ms in BUSY_REREAD_MS {
-            if !protocol::busy_read(report, &resp) {
-                break;
+        let mut last = anyhow!("no attempt");
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            std::thread::sleep(std::time::Duration::from_millis(ms));
-            resp = self.get_feature()?;
+            self.set_feature(report)?;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let mut resp = self.get_feature()?;
+            for ms in BUSY_REREAD_MS {
+                if !protocol::busy_read(report, &resp) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                resp = self.get_feature()?;
+            }
+            match check_response(report, &resp) {
+                Ok(()) => return Ok(resp),
+                Err(e) if resp[6..8] != report[6..8] => last = e,
+                Err(e) => return Err(e),
+            }
         }
-        check_response(report, &resp)?;
-        Ok(resp)
+        Err(last)
     }
 }
 
@@ -554,6 +566,7 @@ impl DeviceAdapter for RazerKeyboardAdapter {
         }
         self.last_error = None;
         self.persist()
+            .map_err(|e| anyhow!("applied, but not saved: {e:#}"))
     }
 
     fn set_many(&mut self, values: &[(SettingKey, SettingValue)]) -> Result<()> {
@@ -871,11 +884,18 @@ mod tests {
         stored_brightness: u8,
         /// Answer this (class, cmd) with failure (0x03).
         fail: Option<(u8, u8)>,
+        /// Answer this many requests with the previous reply (a stale
+        /// GET_REPORT).
+        stale: u8,
     }
 
     impl Fake {
         pub(super) fn set(&mut self, req: &[u8; 90]) -> Result<()> {
             self.sent.push(*req);
+            if self.stale > 0 {
+                self.stale -= 1;
+                return Ok(());
+            }
             let mut resp = *req;
             resp[0] = 0x02;
             match (req[6], req[7]) {
@@ -1004,6 +1024,33 @@ mod tests {
             Some(&SettingValue::Int(80))
         );
         assert!(a.last_error.is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A reply for another command (a late GET_REPORT) sends the request
+    /// again instead of failing the write.
+    #[test]
+    fn huntsman_stale_reply_is_sent_again() {
+        let root = std::env::temp_dir().join(format!("hako-huntsman-stale-{}", std::process::id()));
+        let fake = std::sync::Arc::new(std::sync::Mutex::new(Fake::default()));
+        let mut a = huntsman(&fake, &root);
+        a.set(SettingKey::Brightness, SettingValue::Int(40))
+            .unwrap();
+        sent(&fake);
+        // The effect's reply still answers the brightness request.
+        fake.lock().unwrap().stale = 1;
+        a.set(SettingKey::Brightness, SettingValue::Int(41))
+            .unwrap();
+        assert_eq!(
+            sent(&fake),
+            [brightness(0x00, 0x68), brightness(0x00, 0x68), effect(0x00)]
+        );
+        // Never answered: fails after three sends.
+        fake.lock().unwrap().stale = 3;
+        let err = a
+            .set(SettingKey::Brightness, SettingValue::Int(40))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("mismatch"), "{err:#}");
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -883,6 +883,7 @@ impl DeviceAdapter for Peripheral {
         }
         self.last_error = None;
         self.persist()
+            .map_err(|e| anyhow!("applied, but not saved: {e:#}"))
     }
 
     fn set_many(&mut self, values: &[(SettingKey, SettingValue)]) -> Result<()> {

@@ -16,7 +16,7 @@ use anyhow::Result;
 use clap::Parser;
 use hako_audio::latency::{run_latency_test, LatencyPath, LatencyTestOptions};
 use hako_audio::AudioService;
-use hako_core::config::{load_app_config, ConfigPaths};
+use hako_core::config::{load_app_config, remove_stale_temp_files, ConfigPaths};
 use hako_core::default_socket_path;
 use hako_core::ipc::{audio_latency_samples, IpcRequest};
 use hako_core::{read_json_frame_sync, write_json_frame_sync};
@@ -157,6 +157,15 @@ async fn run(daemon_lock: &mut Option<std::fs::File>) -> Result<()> {
     let (listener, held) = ipc_server::bind(&socket, &lock)?;
     *daemon_lock = Some(held);
 
+    // Left by a daemon that died mid-write (a running process's stay).
+    let stale = remove_stale_temp_files(&paths);
+    if stale > 0 {
+        info!(
+            "removed {stale} stale temp file(s) under {}",
+            paths.root.display()
+        );
+    }
+
     let hub = Arc::new(DaemonHub::new(paths));
     hub.serve_jarvis();
 
@@ -221,17 +230,22 @@ async fn run(daemon_lock: &mut Option<std::fs::File>) -> Result<()> {
     result
 }
 
-/// Ctrl-C / SIGTERM stop the run; it cleans up before returning.
+/// Ctrl-C / SIGTERM / SIGHUP / SIGQUIT stop the run; it cleans up before
+/// returning.
 async fn latency_test_cli(preset: &str, seconds: u32, path: LatencyPath) -> Result<()> {
     let latency = audio_latency_samples(preset)
         .ok_or_else(|| anyhow::anyhow!("unknown latency preset {preset}"))?;
     let stop = Arc::new(AtomicBool::new(false));
     let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    let mut quit = signal(SignalKind::quit())?;
     let flag = stop.clone();
     tokio::spawn(async move {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = terminate.recv() => {}
+            _ = hangup.recv() => {}
+            _ = quit.recv() => {}
         }
         flag.store(true, Ordering::Relaxed);
     });

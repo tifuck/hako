@@ -46,6 +46,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 use tracing::{debug, error, info, warn};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Audio right after the start ping is its bleed into the mic: dropped.
 const BLEED: Duration = Duration::from_millis(150);
@@ -53,6 +54,8 @@ const BLEED: Duration = Duration::from_millis(150);
 const CHUNK: usize = SAMPLE_RATE as usize * 80 / 1000;
 /// Longest wait for a session's final text after its end.
 const FINAL_WAIT: Duration = Duration::from_secs(120);
+/// Longest wait for a model to load.
+const LOAD_WAIT: Duration = Duration::from_secs(120);
 /// First wait before a crashed worker is started again; doubles per crash.
 const RESTART_FIRST: Duration = Duration::from_secs(1);
 const RESTART_MAX: Duration = Duration::from_secs(30);
@@ -134,6 +137,8 @@ pub trait Backend: Send {
     fn play(&mut self, sound: Sound, settings: &SoundSettings);
     fn cancel_start_ping(&mut self);
     fn output(&mut self, job: Job);
+    /// Stop `session`'s output, queued and running (`None`: all of it).
+    fn cancel_output(&mut self, session: Option<u64>);
     fn mute(&mut self, on: bool);
     /// The voice hotkeys may fire (Voice on with a usable model), and the
     /// push-to-command one (Jarvis on too).
@@ -183,6 +188,10 @@ impl Backend for RealBackend {
 
     fn output(&mut self, job: Job) {
         self.queue.push(job);
+    }
+
+    fn cancel_output(&mut self, session: Option<u64>) {
+        self.queue.cancel(session);
     }
 
     fn mute(&mut self, on: bool) {
@@ -255,7 +264,8 @@ enum Ev {
     JarvisWorker(u64, Option<WorkerOut>),
     Jarvis(JarvisOut),
     Download(u64, Result<bool, String>),
-    OutputFailed(String),
+    /// The failed job's session, why.
+    OutputFailed(Option<u64>, String),
     Shutdown(mpsc::Sender<()>),
 }
 
@@ -286,7 +296,7 @@ impl VoiceService {
         let queue = OutputQueue::start(
             {
                 let mut o = Outputter::default();
-                move |job| o.run(job)
+                move |job, stale| o.run(job, stale)
             },
             {
                 let hotkeys = hotkeys.clone();
@@ -294,8 +304,8 @@ impl VoiceService {
             },
             {
                 let tx = tx.clone();
-                move |e| {
-                    let _ = tx.send(Ev::OutputFailed(e));
+                move |session, e| {
+                    let _ = tx.send(Ev::OutputFailed(session, e));
                 }
             },
         );
@@ -315,7 +325,7 @@ impl VoiceService {
             sounds: Sounds::new(dirs.runtime.clone()),
             mute: SinkMute::default(),
             queue,
-            runner: Runner::start(Box::new(env), mic_muted.clone()),
+            runner: Runner::start(Box::new(env), mic_muted.clone(), events.clone()),
             mic_muted,
         };
         Self::with_backend(paths, dirs, events, Box::new(backend), tx, rx)
@@ -450,6 +460,9 @@ struct Session {
     sent: usize,
     /// Processed text output so far.
     typed: String,
+    /// Some of its output failed: `typed` is not what the window has, so
+    /// it is never erased (only appended to).
+    output_failed: bool,
     /// A Jarvis take: transcribed for the command runner, never output.
     clip: Option<Listen>,
     /// Started by a spoken "dictate": the dictation hotkey stops it.
@@ -462,6 +475,7 @@ impl Session {
             method: self.cfg.output.method,
             out: self.cfg.output.clone(),
             layout: self.layout.clone(),
+            session: Some(self.id),
         }
     }
 
@@ -547,6 +561,8 @@ struct Machine {
     accelerators: Vec<String>,
     loaded: Option<(ModelChoice, ModelCaps)>,
     loading: Option<ModelChoice>,
+    /// A `loading` model that has not answered by then failed to load.
+    load_by: Option<Instant>,
     crashes: u32,
     restart_at: Option<Instant>,
     preload: bool,
@@ -628,6 +644,22 @@ fn join(typed: &str, piece: &str) -> String {
     }
 }
 
+/// Backspaces and text that turn `typed` into `fin`, keeping their common
+/// start. A backspace deletes a grapheme (an emoji, a letter with its
+/// accents), not a `char`.
+fn fix_up(typed: &str, fin: &str) -> (usize, String) {
+    let common: usize = typed
+        .graphemes(true)
+        .zip(fin.graphemes(true))
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len())
+        .sum();
+    (
+        typed[common..].graphemes(true).count(),
+        fin[common..].to_string(),
+    )
+}
+
 impl Machine {
     fn new(
         paths: ConfigPaths,
@@ -647,7 +679,11 @@ impl Machine {
         let history = History::new(dirs.history.clone());
         let now = Instant::now();
         Self {
-            entries: history.load(),
+            // Unreadable: shown empty, and never saved over until it reads.
+            entries: history.load().unwrap_or_else(|e| {
+                warn!("voice history: {e:#}");
+                Vec::new()
+            }),
             history,
             paths,
             dirs,
@@ -663,6 +699,7 @@ impl Machine {
             accelerators: Vec::new(),
             loaded: None,
             loading: None,
+            load_by: None,
             crashes: 0,
             restart_at: None,
             preload: false,
@@ -771,7 +808,10 @@ impl Machine {
                     self.pump(now);
                 }
             }
-            Ev::OutputFailed(e) => {
+            Ev::OutputFailed(session, e) => {
+                if let Some(i) = session.and_then(|id| self.session(id)) {
+                    self.sessions[i].output_failed = true;
+                }
                 // One ping per new failure, not per piece of text.
                 if self.output_error.as_ref() != Some(&e) {
                     warn!("voice output: {e}");
@@ -952,6 +992,7 @@ impl Machine {
             pcm: Vec::new(),
             sent: 0,
             typed: String::new(),
+            output_failed: false,
             clip: None,
             by_voice: false,
         });
@@ -994,9 +1035,11 @@ impl Machine {
     }
 
     /// The recording (else the newest session) goes: nothing is output.
+    /// With no session, output still running stops.
     fn cancel(&mut self, now: Instant) {
         let newest = self.sessions.iter().rposition(|s| s.clip.is_none());
         let Some(i) = self.recording().or(newest) else {
+            self.backend.cancel_output(None);
             return;
         };
         if self.sessions[i].recording {
@@ -1008,6 +1051,7 @@ impl Machine {
                 w.send(ToWorker::Msg(WorkerIn::Cancel { session: s.id }));
             }
         }
+        self.backend.cancel_output(Some(s.id));
         self.backend.cancel_start_ping();
         self.backend.play(Sound::Cancel, &s.cfg.sounds);
         info!("voice: session {} cancelled", s.id);
@@ -1218,6 +1262,7 @@ impl Machine {
         }
         self.loaded = None;
         self.loading = Some(model);
+        self.load_by = Some(now + LOAD_WAIT);
     }
 
     fn begin(&mut self, i: usize, caps: &ModelCaps, now: Instant) {
@@ -1315,9 +1360,11 @@ impl Machine {
             // Wake words come from Jarvis's own worker, never this one.
             WorkerOut::Speech { .. } | WorkerOut::Wake { .. } => {}
             WorkerOut::Error { session, message } => {
-                match session.and_then(|id| self.session(id)) {
-                    Some(i) => self.fail(i, message, now),
-                    None if self.loading.is_some() => {
+                match (session, session.and_then(|id| self.session(id))) {
+                    (_, Some(i)) => self.fail(i, message, now),
+                    // A session cancelled or failed meanwhile.
+                    (Some(id), None) => debug!("hako-stt: session {id} (gone): {message}"),
+                    (None, None) if self.loading.is_some() => {
                         let model = self.loading.take().expect("checked");
                         while let Some(i) = self
                             .sessions
@@ -1328,7 +1375,7 @@ impl Machine {
                         }
                         self.error = Some(format!("the model could not be loaded: {message}"));
                     }
-                    None => {
+                    (None, None) => {
                         warn!("hako-stt: {message}");
                         self.error = Some(message);
                     }
@@ -1364,8 +1411,8 @@ impl Machine {
         let lang = language.or(s.cfg.language.as_deref());
         let fin = text::process(raw, &s.cfg.text, lang);
         let ctx = s.ctx();
-        if s.live && s.cfg.output.fix_up_at_end {
-            let (erase, add) = text::fix_up(&s.typed, &fin);
+        if s.live && s.cfg.output.fix_up_at_end && !s.output_failed {
+            let (erase, add) = fix_up(&s.typed, &fin);
             if erase > 0 {
                 self.backend.output(Job::Erase(ctx.clone(), erase));
             }
@@ -1482,6 +1529,21 @@ impl Machine {
         }
         if let Some(at) = self.sessions.iter().filter_map(|s| s.ended).min() {
             next = next.min(at + FINAL_WAIT);
+        }
+        if let Some(at) = self.load_by.filter(|_| self.loading.is_some()) {
+            if now >= at {
+                let message = format!("the model did not load in {} s", LOAD_WAIT.as_secs());
+                warn!("voice: {message}");
+                self.unload();
+                self.back_off(now);
+                while !self.sessions.is_empty() {
+                    self.fail(0, message.clone(), now);
+                }
+                self.error = Some(message);
+                changed = true;
+            } else {
+                next = next.min(at);
+            }
         }
         if self.worker.is_some() && self.sessions.is_empty() && self.loading.is_none() {
             let off = !self.file.enabled;
@@ -1609,7 +1671,13 @@ impl Machine {
             self.settings_changed(file, now);
         }
         for op in ops.iter().filter(|op| !is_setting(op)) {
-            self.action(op).map_err(PatchError::Io)?;
+            self.action(op).map_err(|e| {
+                PatchError::Io(if settings.is_empty() {
+                    e
+                } else {
+                    e.context(format!("settings saved; {} failed", action_label(op)))
+                })
+            })?;
         }
         Ok(())
     }
@@ -1690,7 +1758,7 @@ impl Machine {
                 let (tx, gen) = (self.tx.clone(), self.download_gen);
                 let dl = Download::start(id.clone(), quant.clone(), files, move |r| {
                     let _ = tx.send(Ev::Download(gen, r));
-                });
+                })?;
                 self.download = Some((gen, dl));
                 self.download_error = None;
             }
@@ -1722,7 +1790,7 @@ impl Machine {
                         other => other,
                     };
                     let _ = tx.send(Ev::Download(gen, r));
-                });
+                })?;
                 self.download = Some((gen, dl));
                 self.download_error = None;
             }
@@ -1775,6 +1843,7 @@ impl Machine {
         let old = std::mem::replace(&mut self.file, file);
         let new = self.file.clone();
         if !new.enabled {
+            self.backend.cancel_output(None);
             if let Some(i) = self.recording() {
                 self.end_recording(i);
                 self.sessions.remove(i);
@@ -2283,6 +2352,7 @@ impl Machine {
             pcm,
             sent: 0,
             typed: String::new(),
+            output_failed: false,
             clip: Some(kind),
             by_voice: false,
         });
@@ -2301,6 +2371,7 @@ impl Machine {
                 .clone()
                 .or_else(|| self.layout.clone())
                 .unwrap_or_else(|| "us".into()),
+            session: None,
         };
         match out {
             JarvisOut::Done(outcome) => {
@@ -2337,6 +2408,16 @@ impl Machine {
             },
             JarvisOut::Ping => self.backend.play(Sound::Start, &self.file.sounds),
         }
+    }
+}
+
+/// An action op, for its error.
+fn action_label(op: &VoiceOp) -> &'static str {
+    match op {
+        VoiceOp::Download { .. } | VoiceOp::DownloadWake => "the download",
+        VoiceOp::DeleteModel { .. } | VoiceOp::DeleteCustom { .. } => "deleting the model",
+        VoiceOp::ClearHistory => "clearing the history",
+        _ => "the action",
     }
 }
 

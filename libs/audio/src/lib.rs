@@ -1850,6 +1850,15 @@ fn capture_level(node: &str, card: &str) -> Option<u8> {
     level
 }
 
+/// [`capture_level`] from the cache, never running `amixer`: `None` when not
+/// read yet, else the level and whether a failed read is due again.
+fn cached_level(node: &str, card: &str) -> Option<(Option<u8>, bool)> {
+    let key = (node.to_string(), card.to_string());
+    card_levels()
+        .get(&key)
+        .map(|(level, retry)| (*level, retry.is_some_and(|at| Instant::now() >= at)))
+}
+
 /// The first `[NN%]` of an `amixer sget` volume line.
 fn parse_percent(sget: &str) -> Option<u8> {
     let (_, rest) = sget.split_once('[')?;

@@ -31,10 +31,11 @@ use crate::engine::{
     engine, fader_pod, headroom_pod, params_pod, Direction, Engine, Graph, LinkHandle, Node,
 };
 use crate::{
-    alsa_card, capture_level, card_capture_controls, current_input_source, db_to_gain, dsp_stages,
-    effect_params, filter_chain_config, node_latency, pkill, plugins_for, pw_escape,
-    same_effect_topology, set_capture_percent, set_input_source, spawn_pipewire, stop_child,
-    wpctl_volume, write_conf, DspNode, DspStage, FilterGraph, Plugin, Plugins, NODE_WAIT,
+    alsa_card, cached_level, capture_level, card_capture_controls, current_input_source,
+    db_to_gain, dsp_stages, effect_params, filter_chain_config, node_latency, pkill, plugins_for,
+    pw_escape, same_effect_topology, set_capture_percent, set_input_source, spawn_pipewire,
+    stop_child, wpctl_volume, write_conf, DspNode, DspStage, FilterGraph, Plugin, Plugins,
+    NODE_WAIT,
 };
 use anyhow::{anyhow, Context, Result};
 use hako_core::mixer::{
@@ -58,6 +59,8 @@ const MAX_RETRY: Duration = Duration::from_secs(30);
 const STABLE: Duration = Duration::from_secs(30);
 /// A link this young may not be in the registry cache yet.
 const LINK_GRACE: Duration = Duration::from_secs(1);
+/// Failures in a row after which a link is its strip's problem.
+const LINK_PROBLEM: u32 = 3;
 /// Builtin `mixer` controls, one per summed source (`MAX_SOURCES`).
 const GAINS: [&str; 8] = [
     "Gain 1", "Gain 2", "Gain 3", "Gain 4", "Gain 5", "Gain 6", "Gain 7", "Gain 8",
@@ -104,12 +107,14 @@ pub(crate) fn kill_orphans() {
         if let Some(dir) = hako_core::default_socket_path().parent() {
             remove_orphan_confs(dir);
         }
-        restore_saved(Some(&saved_cards_path(&Naming::daemon())));
+        restore_saved(Some(&saved_cards_path(&Naming::daemon())), &[]);
         restore_moved(&saved_apps_path(&Naming::daemon()));
     }
 }
 
-/// The configs those strips ran from (`hako-mixer-{in,out}-<id>.conf`).
+/// The configs those strips ran from (`hako-mixer-{in,out}-<id>.conf`), and
+/// a latency test's (`hako-test-latency-<pid>-*.conf`) whose process is gone
+/// (killed by a signal it does not handle).
 fn remove_orphan_confs(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -120,12 +125,20 @@ fn remove_orphan_confs(dir: &Path) {
         let strip = ["hako-mixer-in-", "hako-mixer-out-"]
             .iter()
             .any(|prefix| name.starts_with(prefix));
-        if strip && name.ends_with(".conf") {
+        if (strip || latency_test_left(&name)) && name.ends_with(".conf") {
             if let Err(e) = std::fs::remove_file(entry.path()) {
                 warn!("mixer: removing {}: {e}", entry.path().display());
             }
         }
     }
+}
+
+/// A latency test's file whose process is not running any more.
+fn latency_test_left(name: &str) -> bool {
+    name.strip_prefix("hako-test-latency-")
+        .and_then(|rest| rest.split_once('-'))
+        .and_then(|(pid, _)| pid.parse::<u32>().ok())
+        .is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists())
 }
 
 /// Everything a strip's child is built from; [`same_topology`] tells which
@@ -680,33 +693,57 @@ pub fn apps() -> Result<Vec<String>> {
 }
 
 /// The live graph's devices (see [`device_list`]; capture devices with the
-/// input selection and capture level of their ALSA card) and its default sink.
+/// input selection and capture level of their ALSA card as cached, see
+/// `read_controls`) and its default sink.
 pub fn devices(created: &[&str]) -> Result<(Vec<DeviceInfo>, Option<String>)> {
     let (mut list, default_sink) =
         engine()?.with_graph(|graph| (device_list(graph, created), graph.default_sink.clone()));
-    for info in &mut list {
+    read_cards(&mut list, read_controls);
+    Ok((list, default_sink))
+}
+
+/// [`devices`] with every capture card read now (`amixer`, seconds at
+/// worst), not once a background read is in: for a layout made from them.
+pub fn devices_now(created: &[&str]) -> Result<(Vec<DeviceInfo>, Option<String>)> {
+    let (mut list, default_sink) =
+        engine()?.with_graph(|graph| (device_list(graph, created), graph.default_sink.clone()));
+    read_cards(&mut list, read_now);
+    Ok((list, default_sink))
+}
+
+/// Each ALSA capture device's card controls and level as `read` has them
+/// (`None`: shown without).
+fn read_cards(list: &mut [DeviceInfo], read: impl Fn(&str, &str) -> Option<CardRead>) {
+    for info in list {
         if let (DeviceDirection::Source, Some(card)) = (info.device.direction, &info.alsa_card) {
-            let Some(controls) = read_controls(&info.device.node, card) else {
+            let Some((controls, level)) = read(&info.device.node, card) else {
                 continue;
             };
             (info.device.inputs, info.device.capture) = controls;
             if info.device.capture {
-                info.device.capture_now = capture_level(&info.device.node, card);
+                info.device.capture_now = level;
             }
         }
     }
-    Ok((list, default_sink))
+}
+
+/// The card's controls and level, read now unless cached.
+fn read_now(node: &str, card: &str) -> Option<CardRead> {
+    let controls = capture_controls(node, card).ok()?;
+    let level = controls.1.then(|| capture_level(node, card)).flatten();
+    Some((controls, level))
 }
 
 /// (node, card) pairs a background thread is reading (`read_controls`).
 static CARD_READS: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
 
-/// The card's controls as cached, without waiting on `amixer` (a listing
-/// is on the mixer's thread): one not read yet (or due again) is `None`
-/// while a thread reads it, with its capture level, for the next listing.
-fn read_controls(node: &str, card: &str) -> Option<CardControls> {
+/// The card's controls and level as cached, without waiting on `amixer` (a
+/// listing is on the mixer's thread): one not read yet (or whose controls
+/// are due again) is `None` while a thread reads both for the next listing;
+/// a level due again shows the last answer meanwhile.
+fn read_controls(node: &str, card: &str) -> Option<CardRead> {
     let key = (node.to_string(), card.to_string());
-    let cached = CARD_CONTROLS
+    let controls = CARD_CONTROLS
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(&key)
@@ -714,12 +751,21 @@ fn read_controls(node: &str, card: &str) -> Option<CardControls> {
             Some((_, at)) if Instant::now() >= *at => None,
             _ => Some(found.clone()),
         });
-    if cached.is_some() {
+    // Controls show once their level is in too: a listing never reads it.
+    let level = match &controls {
+        Some((_, true)) => cached_level(node, card),
+        _ => Some((None, false)),
+    };
+    let (cached, due) = match (controls, level) {
+        (Some(controls), Some((level, due))) => (Some((controls, level)), due),
+        _ => (None, true),
+    };
+    if !due {
         return cached;
     }
     let reads = || CARD_READS.lock().unwrap_or_else(|p| p.into_inner());
     if !reads().insert(key.clone()) {
-        return None;
+        return cached;
     }
     let reading = key.clone();
     let spawned = std::thread::Builder::new()
@@ -735,11 +781,14 @@ fn read_controls(node: &str, card: &str) -> Option<CardControls> {
         warn!("mixer: reading ALSA card {card}: {e}");
         reads().remove(&key);
     }
-    None
+    cached
 }
 
 /// A card's "Input Source" items and whether it has a capture level.
 type CardControls = (Vec<String>, bool);
+
+/// A card's controls and its capture level.
+type CardRead = (CardControls, Option<u8>);
 
 /// How long a card whose controls could not be read shows none before it is
 /// asked again (`amixer` may take seconds to fail; status reads wait on it).
@@ -1200,7 +1249,9 @@ fn release_card(node: &str, claim: &CardClaim, present: bool, saved: Option<&Pat
         "mixer: {node}: card {} input source back to {previous}",
         claim.card
     );
-    save_previous(saved, &claim.card, None);
+    if let Err(e) = save_previous(saved, &claim.card, None) {
+        warn!("mixer: {e:#}");
+    }
     Ok(())
 }
 
@@ -1313,18 +1364,19 @@ fn load_previous(saved: Option<&Path>, card: &str) -> Option<String> {
 }
 
 /// Remember (`Some`) or forget the card's own input across a crash:
-/// owner-only, replaced atomically, gone once no card is held.
+/// owner-only, replaced atomically, gone once no card is held. A card
+/// without an id is not kept.
 // ponytail: kept in the runtime dir, so a reboot (or logout) forgets it;
 // move it to the config dir if cards stay on hako's input after that.
-fn save_previous(saved: Option<&Path>, card: &str, previous: Option<&str>) {
+fn save_previous(saved: Option<&Path>, card: &str, previous: Option<&str>) -> Result<()> {
     let _records = records();
-    store_previous(saved, card, previous);
+    store_previous(saved, card, previous)
 }
 
 /// `save_previous` under `RECORDS`, held by the caller.
-fn store_previous(saved: Option<&Path>, card: &str, previous: Option<&str>) {
+fn store_previous(saved: Option<&Path>, card: &str, previous: Option<&str>) -> Result<()> {
     let (Some(saved), Some(id)) = (saved, card_id(card)) else {
-        return;
+        return Ok(());
     };
     let mut all = saved_previous(saved);
     let changed = match previous {
@@ -1332,30 +1384,32 @@ fn store_previous(saved: Option<&Path>, card: &str, previous: Option<&str>) {
         None => all.remove(&id).is_some(),
     };
     if !changed {
-        return;
+        return Ok(());
     }
     let encoded = (!all.is_empty()).then(|| serde_json::to_string(&all));
-    if let Err(e) = write_record(saved, encoded) {
-        warn!("mixer: saving card inputs to {}: {e:#}", saved.display());
-    }
+    write_record(saved, encoded)
+        .with_context(|| format!("saving card inputs to {}", saved.display()))
 }
 
 /// Give every card in `saved` its own input back, by card id: what a
 /// crashed run or a failed release left. Only while no claim holds one
-/// (startup, teardown); a card that is not there, or fails, stays listed.
-fn restore_saved(saved: Option<&Path>) {
+/// (startup, teardown); a card that is not there, or fails, stays listed,
+/// as does one in `skip` (card numbers whose release just failed).
+fn restore_saved(saved: Option<&Path>, skip: &[String]) {
     let Some(saved) = saved else {
         return;
     };
     let _records = records();
     for (id, previous) in saved_previous(saved) {
-        let Some(card) = card_number(&id) else {
+        let Some(card) = card_number(&id).filter(|card| !skip.contains(card)) else {
             continue;
         };
         match set_input_source(&card, &previous) {
             Ok(()) => {
                 info!("mixer: card {card} ({id}) input source back to {previous}");
-                store_previous(Some(saved), &card, None);
+                if let Err(e) = store_previous(Some(saved), &card, None) {
+                    warn!("mixer: {e:#}");
+                }
             }
             Err(e) => warn!("mixer: restoring card {card} ({id}) input: {e:#}"),
         }
@@ -1363,7 +1417,8 @@ fn restore_saved(saved: Option<&Path>) {
 }
 
 /// Hand back the app streams a crashed run left moved (`saved`:
-/// `MixerGraph::saved_apps`): kept while PipeWire cannot be reached.
+/// `MixerGraph::saved_apps`): kept while PipeWire cannot be reached; the
+/// ones that could not be handed back stay for the next try.
 fn restore_moved(saved: &Path) {
     let _records = records();
     let moved: BTreeMap<u32, Option<String>> =
@@ -1374,15 +1429,18 @@ fn restore_moved(saved: &Path) {
     let Ok(engine) = engine() else {
         return;
     };
+    let mut kept = BTreeMap::new();
     for (id, was) in moved {
         let there = engine.with_graph(|g| g.nodes.get(&id).is_some_and(|n| serial(n) == was));
         if there {
             if let Err(e) = engine.set_target(id, None) {
                 warn!("mixer: handing back stream {id}: {e:#}");
+                kept.insert(id, was);
             }
         }
     }
-    if let Err(e) = write_record(saved, None) {
+    let encoded = (!kept.is_empty()).then(|| serde_json::to_string(&kept));
+    if let Err(e) = write_record(saved, encoded) {
         warn!("mixer: {}: {e:#}", saved.display());
     }
 }
@@ -1431,8 +1489,14 @@ pub struct MixerGraph {
     /// Their node id and headroom before, by `object.serial`: given back
     /// when no source takes them any more and at teardown.
     headroom_before: HashMap<String, (u32, u32)>,
+    /// Links that failed (`link_failed`), by ends: failures in a row and
+    /// when the next try is due.
+    link_failures: HashMap<(End, End), (u32, Instant)>,
     problems: Vec<StripProblem>,
     running: bool,
+    /// A teardown started and did not finish (it panicked): `drop` does not
+    /// repeat it (a second panic while unwinding would abort hakod).
+    tearing_down: bool,
 }
 
 impl MixerGraph {
@@ -1454,8 +1518,10 @@ impl MixerGraph {
             saved_apps,
             headroom: HashMap::new(),
             headroom_before: HashMap::new(),
+            link_failures: HashMap::new(),
             problems: Vec::new(),
             running: false,
+            tearing_down: false,
         }
     }
 
@@ -1809,17 +1875,41 @@ impl MixerGraph {
             (resolved, missing, alive)
         });
         problems.extend(missing);
+        let now = Instant::now();
+        let failures = &mut self.link_failures;
         self.links.retain(|ends, link| {
             let still = wanted.iter().any(|(e, _, ports)| {
                 e == ends && ports.is_some_and(|(o, i)| (o.1, i.1) == link.ports)
             });
-            still && (alive.contains(&link.handle.id) || link.made.elapsed() < LINK_GRACE)
+            let alive = alive.contains(&link.handle.id);
+            let young = link.made.elapsed() < LINK_GRACE;
+            if still && alive && link.made.elapsed() >= STABLE {
+                failures.remove(ends);
+            } else if still && !alive && !young {
+                // Wanted, its ports there, but gone: PipeWire dropped it.
+                link_failed(failures, ends, now);
+            }
+            still && (alive || young)
         });
+        // One wanted again later starts over.
+        failures.retain(|ends, _| wanted.iter().any(|(e, ..)| e == ends));
         for (ends, key, ports) in wanted {
             let Some((output, input)) = ports else {
                 continue;
             };
-            if self.links.contains_key(&ends) {
+            let failed = self.link_failures.get(&ends).copied();
+            let held = self
+                .links
+                .get(&ends)
+                .is_some_and(|l| l.made.elapsed() >= LINK_GRACE);
+            if let Some((count, _)) = failed.filter(|(n, _)| *n >= LINK_PROBLEM && !held) {
+                let ((from, out), (to, into)) = &ends;
+                problems.push(problem(
+                    &key.1,
+                    format!("link {from}:{out} to {to}:{into}: failed {count} times in a row"),
+                ));
+            }
+            if self.links.contains_key(&ends) || failed.is_some_and(|(_, at)| now < at) {
                 continue;
             }
             match engine.link(output, input) {
@@ -1833,7 +1923,10 @@ impl MixerGraph {
                         },
                     );
                 }
-                Err(error) => problems.push(problem(&key.1, format!("link: {error:#}"))),
+                Err(error) => {
+                    link_failed(&mut self.link_failures, &ends, Instant::now());
+                    problems.push(problem(&key.1, format!("link: {error:#}")));
+                }
             }
         }
     }
@@ -2111,10 +2204,13 @@ impl MixerGraph {
                         .or_else(|| load_previous(self.saved_cards.as_deref(), card))
                     {
                         Some(original) => Ok(original),
+                        // Nor before it is recorded for after a crash.
                         None => current_input_source(card)
                             .context("reading its current input")
-                            .inspect(|original| {
-                                save_previous(self.saved_cards.as_deref(), card, Some(original))
+                            .and_then(|original| {
+                                save_previous(self.saved_cards.as_deref(), card, Some(&original))
+                                    .context("recording its current input")?;
+                                Ok(original)
                             }),
                     }
                     .and_then(|original| {
@@ -2129,7 +2225,9 @@ impl MixerGraph {
                     }),
                     None => match previous.clone() {
                         Some(back) => set_input_source(card, &back).map(|()| {
-                            save_previous(self.saved_cards.as_deref(), card, None);
+                            if let Err(e) = save_previous(self.saved_cards.as_deref(), card, None) {
+                                warn!("mixer: {e:#}");
+                            }
                             previous = None;
                         }),
                         None => Ok(()),
@@ -2178,10 +2276,10 @@ impl MixerGraph {
 
     /// Give every claimed card its input selection back: by card number
     /// (`amixer`), while its node is still on that card or PipeWire can't
-    /// say (the card is most likely the same one).
-    fn release_cards(&mut self) {
+    /// say (the card is most likely the same one). The cards that failed.
+    fn release_cards(&mut self) -> Vec<String> {
         if self.cards.is_empty() {
-            return;
+            return Vec::new();
         }
         let cards: Option<HashMap<String, String>> = engine().ok().map(|engine| {
             engine.with_graph(|graph| {
@@ -2194,6 +2292,7 @@ impl MixerGraph {
                     .collect()
             })
         });
+        let mut failed = Vec::new();
         for (node, claim) in std::mem::take(&mut self.cards) {
             let there = cards
                 .as_ref()
@@ -2201,19 +2300,28 @@ impl MixerGraph {
             // Still saved: `restore_saved` tries it again by card id.
             if let Err(e) = release_card(&node, &claim, there, self.saved_cards.as_deref()) {
                 warn!("mixer: {node}: {e:#}");
+                failed.push(claim.card);
             }
         }
+        failed
+    }
+
+    /// Claimed cards, moved apps and capture headroom back. After the
+    /// strips stopped: a wedged card's `amixer` takes seconds.
+    fn release(&mut self) {
+        let failed = self.release_cards();
+        restore_saved(self.saved_cards.as_deref(), &failed);
+        self.release_apps();
+        self.release_headroom();
     }
 
     /// Stop every strip and wait (briefly) until their nodes are gone, so
     /// whatever comes next may reuse the names. Claimed cards get their
     /// input selection back.
     pub fn teardown(&mut self) {
-        self.release_cards();
-        restore_saved(self.saved_cards.as_deref());
-        self.release_apps();
-        self.release_headroom();
+        self.tearing_down = true;
         self.links.clear();
+        self.link_failures.clear();
         let names: Vec<String> = self.node_names().iter().map(|n| n.to_string()).collect();
         for strip in self.strips.values_mut() {
             strip.stop(&mut self.unreaped);
@@ -2222,23 +2330,36 @@ impl MixerGraph {
         self.strips.clear();
         self.problems.clear();
         self.running = false;
+        self.release();
         if let Ok(engine) = engine() {
             let _ = engine.wait_for(NAME_WAIT, |graph| {
                 Ok(names.iter().all(|name| graph.node_id(name).is_none()))
             });
         }
+        self.tearing_down = false;
     }
+}
+
+/// Count a failure of the link `ends`: tried again after a backoff growing
+/// per failure in a row, as a strip's.
+fn link_failed(
+    failures: &mut HashMap<(End, End), (u32, Instant)>,
+    ends: &(End, End),
+    now: Instant,
+) {
+    let count = failures.get(ends).map_or(0, |(count, _)| *count) + 1;
+    let wait = Duration::from_secs(1 << (count - 1).min(5)).min(MAX_RETRY);
+    failures.insert(ends.clone(), (count, now + wait));
 }
 
 impl Drop for MixerGraph {
     fn drop(&mut self) {
-        self.release_cards();
-        restore_saved(self.saved_cards.as_deref());
-        self.release_apps();
-        self.release_headroom();
-        self.links.clear();
-        for strip in self.strips.values_mut() {
-            strip.stop(&mut self.unreaped);
+        if !self.tearing_down {
+            self.links.clear();
+            for strip in self.strips.values_mut() {
+                strip.stop(&mut self.unreaped);
+            }
+            self.release();
         }
         // ponytail: one last look; a process still stuck now stays a
         // zombie until hakod exits (hand `unreaped` on if that matters).
@@ -2777,11 +2898,15 @@ mod tests {
         std::fs::write(&saved, r#"{"test7":"Front Mic","unplugged":"Line"}"#).unwrap();
         amixer_calls();
         SSET_FAILS.set(true);
-        restore_saved(Some(&saved));
+        restore_saved(Some(&saved), &[]);
         SSET_FAILS.set(false);
         assert_eq!(amixer_calls(), ["7 sset Input Source Front Mic"]);
         assert_eq!(saved_previous(&saved).len(), 2, "failed: kept");
-        restore_saved(Some(&saved));
+        // A card whose release just failed is not asked again at once.
+        restore_saved(Some(&saved), &["7".to_string()]);
+        assert!(amixer_calls().is_empty());
+        assert_eq!(saved_previous(&saved).len(), 2);
+        restore_saved(Some(&saved), &[]);
         assert_eq!(amixer_calls(), ["7 sset Input Source Front Mic"]);
         assert_eq!(
             saved_previous(&saved),
@@ -2799,7 +2924,7 @@ mod tests {
         ));
         let bad = saved.with_extension("json.bad");
         std::fs::write(&saved, "{not json").unwrap();
-        save_previous(Some(&saved), "7", Some("Line"));
+        save_previous(Some(&saved), "7", Some("Line")).unwrap();
         assert_eq!(std::fs::read_to_string(&bad).unwrap(), "{not json");
         assert_eq!(
             saved_previous(&saved),
@@ -2862,14 +2987,140 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
             read = read_controls(node, "7");
         }
+        let (controls, level) = read.unwrap();
         assert_eq!(
-            read,
-            Some((
+            controls,
+            (
                 vec!["Rear Mic".into(), "Front Mic".into(), "Line".into()],
                 true
-            ))
+            )
         );
+        assert!(level.is_some(), "read with its level");
         assert!(amixer_calls().is_empty());
+    }
+
+    /// A listing never runs `amixer` for a level: controls read before
+    /// their level show once it is in; a failed level read due again is
+    /// read off the caller's thread, the controls still shown.
+    #[test]
+    fn a_listing_reads_card_levels_from_the_cache_only() {
+        use crate::tests::amixer_calls;
+        let node = "hako-test-level-cached";
+        let key = (node.to_string(), "7".to_string());
+        let controls = (vec!["Line".to_string()], true);
+        CARD_CONTROLS
+            .lock()
+            .unwrap()
+            .insert(key.clone(), (controls.clone(), None));
+        amixer_calls();
+        assert_eq!(read_controls(node, "7"), None, "its level is not read yet");
+        assert!(amixer_calls().is_empty());
+        let read = |want: fn(&Option<CardRead>) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut read = read_controls(node, "7");
+            while !want(&read) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+                read = read_controls(node, "7");
+            }
+            read
+        };
+        let in_with_level = |r: &Option<CardRead>| matches!(r, Some((_, Some(_))));
+        assert!(in_with_level(&read(in_with_level)));
+        crate::card_levels().insert(key, (None, Some(Instant::now())));
+        assert_eq!(read_controls(node, "7").map(|r| r.0), Some(controls));
+        assert!(amixer_calls().is_empty(), "not on this thread");
+        assert!(in_with_level(&read(in_with_level)));
+        assert!(amixer_calls().is_empty());
+    }
+
+    /// The starter layout's line-in reads its card now: its jack and level
+    /// are set even on a first listing.
+    #[test]
+    fn a_layout_reads_capture_cards_now() {
+        use crate::tests::amixer_calls;
+        let mut line = info("hako-test-starter-line", DeviceDirection::Source, "70");
+        line.alsa_card = Some("7".into());
+        let mut devices = [line];
+        amixer_calls();
+        read_cards(&mut devices, read_now);
+        assert!(!amixer_calls().is_empty(), "read on this thread");
+        assert!(devices[0].device.inputs.contains(&"Line".to_string()));
+        assert!(devices[0].device.capture && devices[0].device.capture_now.is_some());
+        let aux = AuxConfig {
+            capture_name_regex: "hako-test-starter-line".into(),
+            ..AuxConfig::default()
+        };
+        let scene = starter_scene(&Detected {
+            devices: &devices,
+            headset_sink: None,
+            default_sink: None,
+            aux: &aux,
+            aux_enabled: true,
+            capture_percent: Some(40),
+        });
+        let line_in = scene.inputs.iter().find(|i| i.id == "line-in").unwrap();
+        assert!(matches!(&line_in.kind, InputKind::Hardware { sources }
+            if sources[0].alsa_input.as_deref() == Some("Line")
+                && sources[0].capture_percent == Some(40)));
+    }
+
+    /// A link PipeWire keeps dropping is tried again after a growing wait.
+    #[test]
+    fn a_failing_link_backs_off() {
+        let ends = (end("a", "FL"), end("b", "FL"));
+        let mut failures = HashMap::new();
+        let now = Instant::now();
+        for _ in 0..3 {
+            link_failed(&mut failures, &ends, now);
+        }
+        assert_eq!(failures[&ends], (3, now + Duration::from_secs(4)));
+        for _ in 0..10 {
+            link_failed(&mut failures, &ends, now);
+        }
+        assert_eq!(failures[&ends], (13, now + MAX_RETRY));
+    }
+
+    /// A graph whose teardown did not finish (it panicked) does not run it
+    /// again when dropped (while unwinding, a second panic aborts).
+    #[test]
+    fn a_failed_teardown_is_not_repeated_on_drop() {
+        use crate::tests::amixer_calls;
+        let node = "hako-test-teardown-line".to_string();
+        let mut graph = MixerGraph::new(test_naming(), 256);
+        let want = vec![(
+            node.clone(),
+            "line-in".to_string(),
+            (Some("Line".to_string()), None),
+        )];
+        graph.sync_cards(&want, &HashMap::from([(node, (5, "7".to_string()))]));
+        amixer_calls();
+        graph.tearing_down = true;
+        drop(graph);
+        assert!(amixer_calls().is_empty());
+    }
+
+    /// A card whose own input cannot be recorded for after a crash is not
+    /// switched: the input's problem.
+    #[test]
+    fn a_card_is_not_switched_without_a_record_of_its_input() {
+        use crate::tests::amixer_calls;
+        let node = "hako-test-unrecorded-line".to_string();
+        let mut graph = MixerGraph::new(test_naming(), 256);
+        let missing = format!("hako-test-x-missing-{}", std::process::id());
+        graph.saved_cards = Some(std::env::temp_dir().join(missing).join("cards.json"));
+        let want = vec![(
+            node.clone(),
+            "line-in".to_string(),
+            (Some("Line".to_string()), None),
+        )];
+        amixer_calls();
+        let at = HashMap::from([(node.clone(), (5, "7".to_string()))]);
+        let problems = graph.sync_cards(&want, &at);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].message.contains("recording"), "{problems:?}");
+        assert_eq!(amixer_calls(), ["7 sget Input Source"]);
+        assert_eq!(graph.cards[&node].previous, None, "nothing to give back");
+        graph.cards.clear();
     }
 
     #[test]
@@ -3018,12 +3269,17 @@ mod tests {
     fn orphan_strip_configs_are_removed() {
         let dir = std::env::temp_dir().join(format!("hako-test-confs-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // A running latency test's (this process) stays; a dead one's goes
+        // (no pid is above the kernel's limit, 2^22).
+        let running = format!("hako-test-latency-{}-vin.conf", std::process::id());
         let names = [
             "hako-mixer-in-game.conf",
             "hako-mixer-out-A1.conf",
             "hako-mixer-in-game.conf.bak",
             "hako-aux-dsp.conf",
             "hakod.sock",
+            running.as_str(),
+            "hako-test-latency-99999999-mixer-in-t.conf",
         ];
         for name in names {
             std::fs::write(dir.join(name), b"").unwrap();
@@ -3040,6 +3296,7 @@ mod tests {
             [
                 "hako-aux-dsp.conf",
                 "hako-mixer-in-game.conf.bak",
+                running.as_str(),
                 "hakod.sock"
             ]
         );

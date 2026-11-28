@@ -8,12 +8,12 @@ use crate::hotkeys::VOICE_KEYBOARD_NAME;
 use anyhow::{anyhow, bail, Context, Result};
 use evdev::{uinput::VirtualDevice, AttributeSet, EventType, InputEvent, KeyCode};
 use hako_core::voice::{OutputCheck, OutputMethod, OutputSettings, PasteKey, SubmitKey};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tracing::{debug, warn};
@@ -30,6 +30,9 @@ const DEVICE_SETTLE: Duration = Duration::from_millis(200);
 /// Highest key code the virtual keyboard declares (`KEY_MICMUTE`): keyboard
 /// keys only, so udev keeps it a keyboard.
 const MAX_KEY: u16 = 248;
+/// Sessions remembered at once (cancelled, or with failed output): only the
+/// newest few can still have output queued.
+const REMEMBER: usize = 16;
 
 const SHIFT: u8 = 1;
 const ALTGR: u8 = 2;
@@ -41,6 +44,8 @@ pub struct Ctx {
     pub out: OutputSettings,
     /// XKB layout typing maps characters through (`de`, `de(nodeadkeys)`).
     pub layout: String,
+    /// The dictation session it is output for (`None`: Jarvis).
+    pub session: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -58,54 +63,136 @@ pub enum Job {
     Keys(Ctx, Vec<u16>),
 }
 
+impl Job {
+    fn session(&self) -> Option<u64> {
+        match self {
+            Self::Text(c, _) | Self::Erase(c, _) | Self::Submit(c, _) | Self::Keys(c, _) => {
+                c.session
+            }
+            Self::Warm | Self::Copy(_) => None,
+        }
+    }
+}
+
+/// Output that must not run any more: jobs queued before the last
+/// `cancel(None)` (Voice off), or of a cancelled session.
+#[derive(Default)]
+struct Gate {
+    epoch: AtomicU64,
+    cancelled: Mutex<VecDeque<u64>>,
+}
+
+impl Gate {
+    fn stale(&self, epoch: u64, session: Option<u64>) -> bool {
+        self.epoch.load(Ordering::Relaxed) != epoch
+            || session.is_some_and(|s| super::lock(&self.cancelled).contains(&s))
+    }
+}
+
+fn remember(ids: &mut VecDeque<u64>, id: u64) {
+    if ids.len() >= REMEMBER {
+        ids.pop_front();
+    }
+    ids.push_back(id);
+}
+
+type OnError = Arc<dyn Fn(Option<u64>, String) + Send + Sync>;
+
 /// Runs jobs in order on its own thread.
 pub struct OutputQueue {
-    tx: Option<mpsc::Sender<Job>>,
+    /// Each job with the epoch it was queued in.
+    tx: Option<mpsc::Sender<(u64, Job)>>,
     stop: Arc<AtomicBool>,
+    gate: Arc<Gate>,
     thread: Option<JoinHandle<()>>,
+    /// The thread could not be started: every job fails with this.
+    start_error: Option<String>,
+    on_error: OnError,
 }
 
 impl OutputQueue {
     /// `held`: a physical modifier is down (jobs wait until it is not).
+    /// `exec` is told whether its job went stale (cancelled) meanwhile;
+    /// `on_error` gets a failed job's session and why.
     pub fn start(
-        mut exec: impl FnMut(Job) -> Result<()> + Send + 'static,
+        mut exec: impl FnMut(Job, &dyn Fn() -> bool) -> Result<()> + Send + 'static,
         held: impl Fn() -> bool + Send + 'static,
-        on_error: impl Fn(String) + Send + 'static,
+        on_error: impl Fn(Option<u64>, String) + Send + Sync + 'static,
     ) -> Self {
-        let (tx, rx) = mpsc::channel::<Job>();
+        let (tx, rx) = mpsc::channel::<(u64, Job)>();
         let stop = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(Gate::default());
+        let on_error: OnError = Arc::new(on_error);
         let thread = std::thread::Builder::new()
             .name("hako-voice-output".into())
             .spawn({
-                let stop = stop.clone();
+                let (stop, gate, on_error) = (stop.clone(), gate.clone(), on_error.clone());
                 move || {
-                    for job in rx {
+                    // Sessions whose output failed: never erased (what was
+                    // typed is not known), only appended to.
+                    let mut failed = VecDeque::new();
+                    for (epoch, job) in rx {
+                        let session = job.session();
+                        let stale = || stop.load(Ordering::Relaxed) || gate.stale(epoch, session);
                         if job != Job::Warm {
-                            while held() && !stop.load(Ordering::Relaxed) {
+                            while held() && !stale() {
                                 std::thread::sleep(HELD_POLL);
                             }
                         }
                         if stop.load(Ordering::Relaxed) {
                             return;
                         }
-                        if let Err(e) = exec(job) {
-                            on_error(format!("{e:#}"));
+                        let erase = matches!(job, Job::Erase(..));
+                        if stale() || erase && session.is_some_and(|s| failed.contains(&s)) {
+                            continue;
+                        }
+                        if let Err(e) = exec(job, &stale) {
+                            if let Some(s) = session {
+                                remember(&mut failed, s);
+                            }
+                            on_error(session, format!("{e:#}"));
                         }
                     }
                 }
-            })
-            .map_err(|e| warn!("voice: cannot start the output thread: {e}"))
-            .ok();
+            });
+        let (thread, start_error) = match thread {
+            Ok(t) => (Some(t), None),
+            Err(e) => {
+                warn!("voice: cannot start the output thread: {e}");
+                (
+                    None,
+                    Some(format!("the output thread could not be started: {e}")),
+                )
+            }
+        };
         Self {
             tx: Some(tx),
             stop,
+            gate,
             thread,
+            start_error,
+            on_error,
         }
     }
 
     pub fn push(&self, job: Job) {
+        if let Some(e) = &self.start_error {
+            (self.on_error)(job.session(), e.clone());
+            return;
+        }
         if let Some(tx) = &self.tx {
-            let _ = tx.send(job);
+            let _ = tx.send((self.gate.epoch.load(Ordering::Relaxed), job));
+        }
+    }
+
+    /// `session`'s output stops, queued and running (`None`: all output
+    /// queued so far).
+    pub fn cancel(&self, session: Option<u64>) {
+        match session {
+            Some(s) => remember(&mut super::lock(&self.gate.cancelled), s),
+            None => {
+                self.gate.epoch.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -275,7 +362,7 @@ pub fn detect_layout() -> String {
 /// Run `cmd` with `input` on stdin, killed after `wait`. `capture`: read
 /// stdout / stderr (off for tools that fork a server holding them, such as
 /// `wl-copy`).
-fn run_timeout(
+pub(super) fn run_timeout(
     cmd: &mut Command,
     input: Option<&[u8]>,
     capture: bool,
@@ -463,17 +550,17 @@ impl Keyboard {
         Ok(())
     }
 
-    /// Press `code` with modifier keys held.
+    /// Press `code` with modifier keys held. Every key is released even
+    /// after a failed write (none stays down).
     fn chord(&mut self, mods: &[u16], code: u16, delay: Duration) -> Result<()> {
-        for &m in mods {
-            self.key(m, 1, delay)?;
-        }
-        self.key(code, 1, delay)?;
-        self.key(code, 0, delay)?;
-        for &m in mods.iter().rev() {
-            self.key(m, 0, delay)?;
-        }
-        Ok(())
+        let keys: Vec<u16> = mods.iter().copied().chain([code]).collect();
+        let pressed = keys.iter().try_for_each(|&k| self.key(k, 1, delay));
+        let released = keys
+            .iter()
+            .rev()
+            .map(|&k| self.key(k, 0, delay))
+            .fold(Ok(()), Result::and);
+        pressed.and(released)
     }
 }
 
@@ -496,18 +583,21 @@ pub struct Outputter {
 }
 
 impl Outputter {
-    pub fn run(&mut self, job: Job) -> Result<()> {
+    /// `stale`: the job was cancelled (checked between keys).
+    pub fn run(&mut self, job: Job, stale: &dyn Fn() -> bool) -> Result<()> {
         match job {
             Job::Warm => {
                 self.keyboard()?;
                 Ok(())
             }
-            Job::Text(ctx, text) => self.text(&ctx, &text),
+            Job::Text(ctx, text) => self.text(&ctx, &text, stale),
             Job::Erase(ctx, n) => {
                 let delay = key_delay(&ctx);
-                let kb = self.keyboard()?;
                 for _ in 0..n {
-                    kb.chord(&[], KeyCode::KEY_BACKSPACE.0, delay)?;
+                    if stale() {
+                        break;
+                    }
+                    self.chord(&[], KeyCode::KEY_BACKSPACE.0, delay)?;
                 }
                 Ok(())
             }
@@ -518,7 +608,7 @@ impl Outputter {
                     SubmitKey::CtrlEnter => &[KeyCode::KEY_LEFTCTRL.0],
                     SubmitKey::ShiftEnter => &[KeyCode::KEY_LEFTSHIFT.0],
                 };
-                self.keyboard()?.chord(mods, KeyCode::KEY_ENTER.0, delay)
+                self.chord(mods, KeyCode::KEY_ENTER.0, delay)
             }
             Job::Copy(text) => {
                 let clip = clipboard().map_err(anyhow::Error::msg)?;
@@ -529,16 +619,20 @@ impl Outputter {
                     bail!("only keyboard keys can be pressed");
                 }
                 let delay = key_delay(&ctx);
-                let kb = self.keyboard()?;
-                for &k in &keys {
-                    kb.key(k, 1, delay)?;
-                }
-                for &k in keys.iter().rev() {
-                    kb.key(k, 0, delay)?;
-                }
-                Ok(())
+                let (last, held) = keys.split_last().expect("checked");
+                self.chord(held, *last, delay)
             }
         }
+    }
+
+    /// [`Keyboard::chord`]; a failed write drops the keyboard, so the next
+    /// job makes a new one.
+    fn chord(&mut self, mods: &[u16], code: u16, delay: Duration) -> Result<()> {
+        let r = self.keyboard()?.chord(mods, code, delay);
+        if r.is_err() {
+            self.keyboard = None;
+        }
+        r
     }
 
     fn keyboard(&mut self) -> Result<&mut Keyboard> {
@@ -557,33 +651,34 @@ impl Outputter {
         Ok(&self.map.as_ref().expect("just made").1)
     }
 
-    fn text(&mut self, ctx: &Ctx, text: &str) -> Result<()> {
+    fn text(&mut self, ctx: &Ctx, text: &str, stale: &dyn Fn() -> bool) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
         match ctx.method {
-            OutputMethod::Type => self.type_text(ctx, text),
+            OutputMethod::Type => self.type_text(ctx, text, stale),
             OutputMethod::Paste => self.paste(ctx, text),
             OutputMethod::Clipboard => clipboard()
                 .map_err(anyhow::Error::msg)?
                 .set(false, text.as_bytes()),
             OutputMethod::External => external(ctx, text),
             OutputMethod::Command => {
-                let typed = command(ctx, text).unwrap_or_else(|e| {
-                    warn!("voice: output command: {e:#}");
-                    text.to_string()
-                });
-                self.type_text(ctx, &typed)
+                // Its failure types nothing (not the raw transcript).
+                let typed = command(ctx, text).context("the output command")?;
+                self.type_text(ctx, &typed, stale)
             }
         }
     }
 
-    fn type_text(&mut self, ctx: &Ctx, text: &str) -> Result<()> {
+    fn type_text(&mut self, ctx: &Ctx, text: &str, stale: &dyn Fn() -> bool) -> Result<()> {
         let pieces = plan(text, self.map(&ctx.layout)?);
         let delay = key_delay(ctx);
         for piece in pieces {
+            if stale() {
+                break;
+            }
             match piece {
-                Piece::Key(code, mods) => self.keyboard()?.chord(&mod_keys(mods), code, delay)?,
+                Piece::Key(code, mods) => self.chord(&mod_keys(mods), code, delay)?,
                 Piece::Paste(run) => self.paste(ctx, &run)?,
             }
         }
@@ -598,7 +693,11 @@ impl Outputter {
         // clipboard is replaced); upgrade with per-MIME-type copies if asked.
         let old = (clip.get(false), clip.get(true));
         clip.set(false, text.as_bytes())?;
-        clip.set(true, text.as_bytes())?;
+        // Best effort: apps paste from the clipboard.
+        let primary = clip
+            .set(true, text.as_bytes())
+            .map_err(|e| warn!("voice: setting the primary selection: {e:#}"))
+            .is_ok();
         let delay = key_delay(ctx);
         let (mods, key) = match ctx.out.paste_key {
             PasteKey::ShiftInsert => (vec![KeyCode::KEY_LEFTSHIFT.0], KeyCode::KEY_INSERT.0),
@@ -608,16 +707,20 @@ impl Outputter {
                 self.letter('v', ctx),
             ),
         };
-        self.keyboard()?.chord(&mods, key, delay)?;
-        std::thread::sleep(Duration::from_millis(ctx.out.restore_ms.into()));
-        for (primary, old) in [(false, old.0), (true, old.1)] {
+        let pasted = self.chord(&mods, key, delay);
+        if pasted.is_ok() {
+            std::thread::sleep(Duration::from_millis(ctx.out.restore_ms.into()));
+        }
+        // Restored whether or not the paste key went out.
+        let old = [(false, old.0), (true, old.1.filter(|_| primary))];
+        for (primary, old) in old {
             if let Some(old) = old {
                 if let Err(e) = clip.set(primary, &old) {
                     warn!("voice: restoring the clipboard: {e:#}");
                 }
             }
         }
-        Ok(())
+        pasted
     }
 
     /// The key that types `c` in the layout (`Ctrl+V` on Dvorak is not `KEY_V`).
@@ -851,9 +954,18 @@ mod tests {
                 ..Default::default()
             },
             layout: "us".into(),
+            session: None,
         };
         assert_eq!(command(&ctx("/usr/bin/rev"), "abc").unwrap(), "cba");
         assert!(command(&ctx("/usr/bin/false"), "abc").is_err());
+        // A failed command types nothing, not the transcript (an unknown
+        // layout so a regression fails before it could type).
+        let mut failing = ctx("/usr/bin/false");
+        failing.layout = "no-such-layout".into();
+        let e = Outputter::default()
+            .text(&failing, "abc", &|| false)
+            .unwrap_err();
+        assert!(format!("{e:#}").starts_with("the output command"), "{e:#}");
         let start = Instant::now();
         assert!(run_timeout(
             Command::new("/usr/bin/sleep").arg("5"),
@@ -873,7 +985,7 @@ mod tests {
         let q = OutputQueue::start(
             {
                 let done = done.clone();
-                move |job| {
+                move |job, _| {
                     done.lock().unwrap().push(job);
                     let _ = tx.send(());
                     Ok(())
@@ -883,12 +995,13 @@ mod tests {
                 let held = held.clone();
                 move || held.load(Ordering::Relaxed)
             },
-            |_| {},
+            |_, _| {},
         );
         let ctx = Ctx {
             method: OutputMethod::Type,
             out: OutputSettings::default(),
             layout: "us".into(),
+            session: None,
         };
         q.push(Job::Warm);
         q.push(Job::Text(ctx.clone(), "one".into()));
@@ -911,6 +1024,72 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_output_is_dropped_and_failed_sessions_never_erased() {
+        let done = Arc::new(Mutex::new(Vec::new()));
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let held = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = mpsc::channel();
+        let q = OutputQueue::start(
+            {
+                let done = done.clone();
+                move |job, _| {
+                    let failed = matches!(&job, Job::Text(_, t) if t == "fail");
+                    done.lock().unwrap().push(job);
+                    let _ = tx.send(());
+                    if failed {
+                        bail!("no clipboard");
+                    }
+                    Ok(())
+                }
+            },
+            {
+                let held = held.clone();
+                move || held.load(Ordering::Relaxed)
+            },
+            {
+                let errors = errors.clone();
+                move |session, e| errors.lock().unwrap().push((session, e))
+            },
+        );
+        let ctx = |session| Ctx {
+            method: OutputMethod::Type,
+            out: OutputSettings::default(),
+            layout: "us".into(),
+            session,
+        };
+        let text = |session, t: &str| Job::Text(ctx(session), t.into());
+        let ran = |n: usize| {
+            for _ in 0..n {
+                rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            std::mem::take(&mut *done.lock().unwrap())
+        };
+        // Queued while a modifier is held: session 1 is cancelled, Voice
+        // off drops what came before it.
+        q.push(text(Some(1), "one"));
+        q.push(text(Some(2), "two"));
+        q.push(text(None, "jarvis"));
+        q.cancel(Some(1));
+        held.store(false, Ordering::Relaxed);
+        assert_eq!(ran(2), [text(Some(2), "two"), text(None, "jarvis")]);
+        held.store(true, Ordering::Relaxed);
+        q.push(text(Some(2), "old"));
+        q.cancel(None);
+        q.push(text(Some(2), "new"));
+        held.store(false, Ordering::Relaxed);
+        assert_eq!(ran(1), [text(Some(2), "new")]);
+        // Session 3's output failed: its fix-up never erases.
+        q.push(text(Some(3), "fail"));
+        q.push(Job::Erase(ctx(Some(3)), 4));
+        q.push(Job::Erase(ctx(Some(4)), 1));
+        assert_eq!(ran(2), [text(Some(3), "fail"), Job::Erase(ctx(Some(4)), 1)]);
+        assert_eq!(
+            *errors.lock().unwrap(),
+            [(Some(3), "no clipboard".to_string())]
+        );
+    }
+
+    #[test]
     fn checks_cover_every_method() {
         let c = checks(&OutputSettings::default());
         assert_eq!(c.len(), OutputMethod::ALL.len());
@@ -926,12 +1105,14 @@ mod tests {
     #[ignore = "types through a real uinput keyboard"]
     fn live_uinput_typing() {
         let mut o = Outputter::default();
-        o.run(Job::Warm).unwrap();
+        o.run(Job::Warm, &|| false).unwrap();
         let ctx = Ctx {
             method: OutputMethod::Type,
             out: OutputSettings::default(),
             layout: detect_layout(),
+            session: None,
         };
-        o.run(Job::Text(ctx, "hako voice test".into())).unwrap();
+        o.run(Job::Text(ctx, "hako voice test".into()), &|| false)
+            .unwrap();
     }
 }

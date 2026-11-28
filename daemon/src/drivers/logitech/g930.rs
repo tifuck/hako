@@ -44,10 +44,12 @@ fn sidetone_request(level: u8) -> [u8; REPORT] {
     b
 }
 
-/// Raw level (byte 13) → percent, linear between the empty and full marks.
-fn battery_percent(raw: u8) -> u8 {
-    let raw = raw.clamp(RAW_EMPTY, RAW_FULL);
-    ((u16::from(raw - RAW_EMPTY) * 100) / u16::from(RAW_FULL - RAW_EMPTY)) as u8
+/// Raw level (byte 13) → percent, linear between the empty and full marks;
+/// `None` outside them (headset off, not a level).
+fn battery_percent(raw: u8) -> Option<u8> {
+    (RAW_EMPTY..=RAW_FULL)
+        .contains(&raw)
+        .then(|| ((u16::from(raw - RAW_EMPTY) * 100) / u16::from(RAW_FULL - RAW_EMPTY)) as u8)
 }
 
 /// Byte 13 of a battery reply of `len` bytes, if it reaches that far.
@@ -140,7 +142,16 @@ impl G930 {
             }
             raw.context("short battery reply")
         };
-        self.battery.percent = read().ok().map(battery_percent);
+        match read() {
+            Ok(raw) => {
+                self.battery.percent = battery_percent(raw);
+                self.last_error = None;
+            }
+            Err(e) => {
+                self.battery.percent = None;
+                self.last_error = Some(format!("battery: {e:#}"));
+            }
+        }
     }
 }
 
@@ -217,11 +228,11 @@ mod tests {
 
     #[test]
     fn battery_scale() {
-        assert_eq!(battery_percent(44), 0);
-        assert_eq!(battery_percent(91), 100);
-        assert_eq!(battery_percent(67), 48);
-        assert_eq!(battery_percent(10), 0);
-        assert_eq!(battery_percent(200), 100);
+        assert_eq!(battery_percent(44), Some(0));
+        assert_eq!(battery_percent(91), Some(100));
+        assert_eq!(battery_percent(67), Some(48));
+        assert_eq!(battery_percent(10), None);
+        assert_eq!(battery_percent(200), None);
         let mut reply = [0u8; REPORT];
         reply[13] = 67;
         assert_eq!(battery_raw(&reply, REPORT), Some(67));

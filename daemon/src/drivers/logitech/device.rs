@@ -375,7 +375,7 @@ impl HidppAdapter {
                 }
                 Err(e) => {
                     warn!("{}: hidpp probe: {e}", self.name);
-                    self.last_error = Some(e.to_string());
+                    self.last_error = Some(format!("{e:#}"));
                 }
             }
         }
@@ -417,14 +417,14 @@ impl HidppAdapter {
             };
             if let Err(e) = written {
                 warn!("{}: restore {}: {e}", self.name, key.as_str());
-                self.last_error = Some(e.to_string());
+                self.last_error = Some(format!("{e:#}"));
             }
         }
         // Firmware falls back to its onboard effect after power-up.
         if self.feat.led.is_some() && get_setting(&self.settings, SettingKey::Effect).is_some() {
             if let Err(e) = self.apply_lighting() {
                 warn!("{}: lighting restore: {e}", self.name);
-                self.last_error = Some(e.to_string());
+                self.last_error = Some(format!("{e:#}"));
             }
         }
     }
@@ -460,6 +460,15 @@ impl HidppAdapter {
             }
         }
         self.feat = feat;
+        // Re-read below for the features just found: a control of one the
+        // table no longer lists must not stay offered.
+        self.battery = None;
+        self.dpis.clear();
+        self.lod_settable = false;
+        self.rates.clear();
+        self.zones.clear();
+        self.brightness = None;
+        self.perkey = None;
         self.read_name(&mut missed);
         self.read_caps(&mut missed);
         if !missed.is_empty() {
@@ -824,7 +833,10 @@ impl HidppAdapter {
             if self.zones.is_empty() && !self.probed {
                 bail!("lighting effects not read from the device yet");
             }
-            return Ok(());
+            if self.zones.is_empty() {
+                return Ok(());
+            }
+            bail!("{} has no {} effect", self.name, effect.as_str());
         }
         self.ensure_host_mode()?;
         let rgb = fid == hidpp::FEAT_RGB;
@@ -1044,18 +1056,15 @@ impl DeviceAdapter for HidppAdapter {
                 }
                 self.apply_lighting()
             }
-            SettingKey::Brightness => {
-                let idx = self.feat.brightness.context("no brightness feature")?;
-                self.call(idx, 0x02, &(n as u16).to_be_bytes()).map(|_| ())
-            }
-            SettingKey::MicSideTone => {
-                let idx = self.feat.sidetone.context("no sidetone feature")?;
-                self.call(idx, 0x01, &[n as u8]).map(|_| ())
-            }
-            SettingKey::PmShutdown => {
-                let idx = self.feat.adc_power.context("no auto-off feature")?;
-                self.call(idx, 0x02, &[n as u8]).map(|_| ())
-            }
+            SettingKey::Brightness => (self.feat.brightness)
+                .context("no brightness feature")
+                .and_then(|idx| self.call(idx, 0x02, &(n as u16).to_be_bytes()).map(|_| ())),
+            SettingKey::MicSideTone => (self.feat.sidetone)
+                .context("no sidetone feature")
+                .and_then(|idx| self.call(idx, 0x01, &[n as u8]).map(|_| ())),
+            SettingKey::PmShutdown => (self.feat.adc_power)
+                .context("no auto-off feature")
+                .and_then(|idx| self.call(idx, 0x02, &[n as u8]).map(|_| ())),
             _ => Ok(()),
         };
         if let Err(e) = result {
@@ -1072,7 +1081,7 @@ impl DeviceAdapter for HidppAdapter {
             let several = self.zones.len() > 1 || self.perkey.is_some();
             let lit = get_setting(&before, SettingKey::Effect).is_some();
             self.settings = before;
-            self.last_error = Some(e.to_string());
+            self.last_error = Some(format!("{e:#}"));
             if lighting && several && lit {
                 // Zones written before the failure get the old lighting back.
                 if let Err(e) = self.apply_lighting() {
@@ -1258,6 +1267,35 @@ mod tests {
         }];
         assert!(a.apply_lighting().is_err());
         assert!(!a.led_claimed);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A write that cannot reach the device (feature gone, effect the zones
+    /// lack) fails and keeps the old value, like a refused one.
+    #[test]
+    fn a_write_that_does_nothing_is_refused() {
+        let root = std::env::temp_dir().join(format!("hako-hidpp-nofeat-{}", std::process::id()));
+        let mut a = silent(&root);
+        a.online = true;
+        a.brightness = Some((0, 100));
+        let err = a
+            .set(SettingKey::Brightness, SettingValue::Int(50))
+            .unwrap_err();
+        assert!(err.to_string().contains("no brightness feature"), "{err}");
+        assert_eq!(get_setting(&a.settings, SettingKey::Brightness), None);
+        assert!(a.last_error.is_some());
+
+        a.probed = true;
+        a.feat.led = Some((5, hidpp::FEAT_COLOR_LED));
+        a.zones = vec![LedZone {
+            index: 0,
+            slots: HashMap::from([(MouseEffectKind::Static.effect_id(), 1)]),
+        }];
+        let err = a
+            .set(SettingKey::Effect, SettingValue::Text("breathe".into()))
+            .unwrap_err();
+        assert!(err.to_string().contains("no breathe effect"), "{err}");
+        assert_eq!(get_setting(&a.settings, SettingKey::Effect), None);
         let _ = std::fs::remove_dir_all(root);
     }
 

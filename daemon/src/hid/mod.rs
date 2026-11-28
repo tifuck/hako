@@ -1,6 +1,6 @@
 //! Pure-Rust hidraw helpers (no libusb-dev required).
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -45,21 +45,21 @@ pub fn enumerate_hidraw() -> Result<Vec<HidDeviceInfo>> {
         };
         let name = ent.file_name().to_string_lossy().into_owned();
         let dev = ent.path().join("device");
-        let uevent = std::fs::read_to_string(dev.join("uevent")).unwrap_or_default();
-        let mut vid = 0u16;
-        let mut pid = 0u16;
-        let mut bus = 0u16;
+        // Without its IDs a node would pass for an unlisted 0000:0000 device.
+        let uevent = match std::fs::read_to_string(dev.join("uevent")) {
+            Ok(uevent) => uevent,
+            Err(e) => {
+                debug!("{name}: uevent: {e}");
+                continue;
+            }
+        };
+        let Some((bus, vid, pid)) = hid_id(&uevent) else {
+            debug!("{name}: no usable HID_ID in its uevent");
+            continue;
+        };
         let mut uniq = String::new();
         let mut hid_name = String::new();
         for line in uevent.lines() {
-            if let Some(rest) = line.strip_prefix("HID_ID=") {
-                let parts: Vec<_> = rest.split(':').collect();
-                if parts.len() >= 3 {
-                    bus = u16::from_str_radix(parts[0], 16).unwrap_or(0);
-                    vid = u16::from_str_radix(parts[1], 16).unwrap_or(0);
-                    pid = u16::from_str_radix(parts[2], 16).unwrap_or(0);
-                }
-            }
             if let Some(rest) = line.strip_prefix("HID_UNIQ=") {
                 uniq = rest.to_string();
             }
@@ -80,6 +80,13 @@ pub fn enumerate_hidraw() -> Result<Vec<HidDeviceInfo>> {
         });
     }
     Ok(out)
+}
+
+/// `HID_ID=bbbb:vvvvvvvv:pppppppp` of a uevent as (bus, vendor, product).
+fn hid_id(uevent: &str) -> Option<(u16, u16, u16)> {
+    let rest = uevent.lines().find_map(|l| l.strip_prefix("HID_ID="))?;
+    let mut parts = rest.split(':').map(|p| u16::from_str_radix(p, 16).ok());
+    Some((parts.next()??, parts.next()??, parts.next()??))
 }
 
 pub const BUS_USB: u16 = 0x03;
@@ -139,11 +146,14 @@ pub struct HidrawDevice {
     pub path: PathBuf,
 }
 
+/// Longest buffer [`hidioc`] can describe.
+pub const HIDIOC_MAX_LEN: usize = 0x3fff;
+
 /// `_IOC(_IOC_READ|_IOC_WRITE, 'H', nr, len)`: HIDIOC\[SG\]FEATURE (6/7),
 /// HIDIOCGINPUT (0x0a).
 pub fn hidioc(nr: u64, len: usize) -> libc::c_ulong {
     // The size field is 14 bits: a longer buffer would build another ioctl.
-    assert!(len <= 0x3fff, "HID ioctl buffer of {len} bytes");
+    assert!(len <= HIDIOC_MAX_LEN, "HID ioctl buffer of {len} bytes");
     (3u64 << 30) | ((len as u64) << 16) | (u64::from(b'H') << 8) | nr
 }
 
@@ -188,13 +198,24 @@ pub fn report_ids(desc: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// The length of `buf` for [`hidioc`]; a longer buffer is an error, not a panic
+/// (report lengths can come from a device's descriptor).
+fn ioctl_len(buf: &[u8]) -> Result<usize> {
+    ensure!(
+        buf.len() <= HIDIOC_MAX_LEN,
+        "HID ioctl buffer of {} bytes (at most {HIDIOC_MAX_LEN})",
+        buf.len()
+    );
+    Ok(buf.len())
+}
+
 impl HidrawDevice {
     /// HIDIOCSFEATURE. `buf[0]` is the report id (0 if the device has none).
     pub fn set_feature(&self, buf: &mut [u8]) -> Result<()> {
         let ret = unsafe {
             libc::ioctl(
                 self.file.as_raw_fd(),
-                hidioc(0x06, buf.len()),
+                hidioc(0x06, ioctl_len(buf)?),
                 buf.as_mut_ptr(),
             )
         };
@@ -205,8 +226,15 @@ impl HidrawDevice {
     }
 
     /// HIDIOCGFEATURE. Set `buf[0]` to the report id; data comes back in `buf[1..]`.
+    /// A reply shorter than `buf` is an error (its tail would read as zeros).
     pub fn get_feature(&self, buf: &mut [u8]) -> Result<()> {
-        self.get_feature_len(buf).map(|_| ())
+        let n = self.get_feature_len(buf)?;
+        ensure!(
+            n >= buf.len(),
+            "HIDIOCGFEATURE: short reply ({n} of {} bytes)",
+            buf.len()
+        );
+        Ok(())
     }
 
     /// [`Self::get_feature`] that returns how many bytes (report id included)
@@ -215,7 +243,7 @@ impl HidrawDevice {
         let ret = unsafe {
             libc::ioctl(
                 self.file.as_raw_fd(),
-                hidioc(0x07, buf.len()),
+                hidioc(0x07, ioctl_len(buf)?),
                 buf.as_mut_ptr(),
             )
         };
@@ -581,6 +609,33 @@ mod tests {
             .err()
             .unwrap();
         assert!(!format!("{e:#}").contains("Permission denied"), "{e:#}");
+    }
+
+    #[test]
+    fn nodes_without_hid_ids_are_skipped() {
+        let uevent =
+            "DRIVER=hid-generic\nHID_ID=0003:0000046D:0000C543\nHID_NAME=Logitech USB Receiver\n";
+        assert_eq!(hid_id(uevent), Some((0x03, 0x046d, 0xc543)));
+        assert_eq!(hid_id("HID_NAME=x\n"), None);
+        assert_eq!(hid_id("HID_ID=0003:0000046D\n"), None);
+        assert_eq!(hid_id("HID_ID=0003:zz:0000C543\n"), None);
+        assert_eq!(hid_id(""), None);
+    }
+
+    #[test]
+    fn oversized_feature_buffers_are_errors() {
+        // A regular file: any ioctl that ran would fail, not panic.
+        let path = std::env::temp_dir().join(format!("hako-hidioc-{}", std::process::id()));
+        std::fs::write(&path, []).unwrap();
+        let dev = HidrawDevice::open(&path).unwrap();
+        let mut big = vec![0u8; HIDIOC_MAX_LEN + 1];
+        for e in [
+            dev.set_feature(&mut big).unwrap_err(),
+            dev.get_feature_len(&mut big).unwrap_err(),
+        ] {
+            assert!(format!("{e:#}").contains("at most"), "{e:#}");
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

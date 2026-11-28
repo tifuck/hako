@@ -34,6 +34,9 @@ const PUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Connections served at once; more are refused until one closes.
 /// ponytail: one cap for all of the user's clients, not per client.
 const MAX_CLIENTS: usize = 64;
+/// Refused connections told why at once (each waits up to `PUSH_TIMEOUT`
+/// for its request); beyond, they are closed without an answer.
+const MAX_REFUSING: usize = 16;
 /// A request connection that sends nothing for this long is closed, so
 /// leaked ones cannot take every slot (the UI polls every 2 s).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -75,6 +78,7 @@ pub async fn serve(listener: UnixListener, hub: Arc<DaemonHub>) -> Result<()> {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
+    let refusing = Arc::new(Semaphore::new(MAX_REFUSING));
     let mut full = false;
     loop {
         // Accept errors (out of fds, aborted handshake) are per connection;
@@ -97,7 +101,12 @@ pub async fn serve(listener: UnixListener, hub: Arc<DaemonHub>) -> Result<()> {
                 warn!("{MAX_CLIENTS} IPC clients connected; refusing more");
             }
             full = true;
-            tokio::spawn(refuse(stream));
+            if let Ok(permit) = refusing.clone().try_acquire_owned() {
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    refuse(stream).await;
+                });
+            }
             continue;
         };
         full = false;
@@ -130,15 +139,29 @@ fn peer_allowed(cred: &std::io::Result<UCred>, uid: u32) -> bool {
 }
 
 async fn handle_client(mut stream: UnixStream, hub: Arc<DaemonHub>) -> Result<()> {
-    let mut captures = Vec::new();
-    let result = serve_requests(&mut stream, &hub, &mut captures, IDLE_TIMEOUT).await;
+    let mut captures = Captures {
+        hub: hub.clone(),
+        started: Vec::new(),
+    };
+    serve_requests(&mut stream, &hub, &mut captures.started, IDLE_TIMEOUT).await
+}
+
+/// The captures a connection started, ended when it goes however it goes
+/// (a request handler that panics included).
+struct Captures {
+    hub: Arc<DaemonHub>,
+    started: Vec<(DeviceId, u64)>,
+}
+
+impl Drop for Captures {
     // Listening must not outlive the client that asked for it (UI closed or
     // crashed mid-capture): input would stay ungrabbed and, for a recording,
     // every keyboard would keep being read.
-    for capture in captures {
-        hub.end_capture(capture);
+    fn drop(&mut self) {
+        for capture in self.started.drain(..) {
+            self.hub.end_capture(capture);
+        }
     }
-    result
 }
 
 /// Request loop of one connection. `captures` tracks the device and session
@@ -172,11 +195,11 @@ async fn serve_requests(
             }
         };
         // Event messages from server use type field; client requests use method
+        let id = v.get("id").cloned().unwrap_or_default();
         let req: IpcRequest = match serde_json::from_value(v) {
             Ok(r) => r,
             Err(e) => {
-                let resp =
-                    IpcResponse::err(serde_json::json!(null), "invalid_value", e.to_string());
+                let resp = IpcResponse::err(id, "invalid_value", e.to_string());
                 push(write_json_frame(stream, &resp), PUSH_TIMEOUT).await?;
                 continue;
             }
@@ -538,6 +561,86 @@ mod tests {
         assert_eq!(resp.id, serde_json::json!(9));
         assert_eq!(resp.error.unwrap().code, "busy");
         refused.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_request_that_does_not_parse_gets_its_id_back() {
+        let hub = crate::hub::tests::hub("ipc-bad-request");
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        let mut captures = Vec::new();
+        let served = serve_requests(&mut server, &hub, &mut captures, Duration::from_secs(5));
+        let ask = async move {
+            let bogus = serde_json::json!({"id": 4, "method": "Bogus"});
+            write_json_frame(&mut client, &bogus).await.unwrap();
+            read_json_frame(&mut client).await.unwrap()
+        };
+        let (served, v) = tokio::join!(served, ask);
+        served.unwrap();
+        let resp: IpcResponse = serde_json::from_value(v).unwrap();
+        assert_eq!(resp.id, serde_json::json!(4));
+        assert_eq!(resp.error.unwrap().code, "invalid_value");
+        crate::hub::tests::close(hub);
+    }
+
+    #[tokio::test]
+    async fn a_capture_ends_with_its_connection_even_after_a_panic() {
+        let hub = Arc::new(crate::hub::tests::hub("ipc-capture"));
+        let id = crate::hub::tests::remappable(&hub, 0x6a7a);
+        let start = IpcRequest {
+            id: serde_json::json!(1),
+            method: Method::StartCapture,
+            params: serde_json::json!({"device_id": id, "role": "source"}),
+        };
+        let (resp, started) = hub.start_capture(start);
+        assert!(resp.ok, "{resp:?}");
+        let captures = Captures {
+            hub: hub.clone(),
+            started: vec![started.unwrap()],
+        };
+        let served = tokio::spawn(async move {
+            let _captures = captures;
+            panic!("request handler bug");
+        });
+        assert!(served.await.is_err());
+        let get = IpcRequest {
+            id: serde_json::json!(2),
+            method: Method::GetRemaps,
+            params: serde_json::json!({"device_id": id}),
+        };
+        let snap: hako_core::remap::DeviceRemaps =
+            serde_json::from_value(hub.handle(get).await.result.unwrap()).unwrap();
+        assert_eq!(snap.capturing, None, "still listening");
+        crate::hub::tests::close(Arc::try_unwrap(hub).ok().unwrap());
+    }
+
+    /// Over the client cap a few connections are told why; past those, each
+    /// is closed at once instead of holding a task and an fd for seconds.
+    #[tokio::test]
+    async fn refusals_past_their_cap_are_closed_at_once() {
+        let hub = Arc::new(crate::hub::tests::hub("ipc-refusals"));
+        let sock = hub.paths.root.join("d.sock");
+        let server = tokio::spawn(serve(UnixListener::bind(&sock).unwrap(), hub.clone()));
+        let mut held = Vec::new();
+        for _ in 0..MAX_CLIENTS + MAX_REFUSING {
+            held.push(UnixStream::connect(&sock).await.unwrap());
+        }
+        let mut over = UnixStream::connect(&sock).await.unwrap();
+        let mut rest = Vec::new();
+        let n = tokio::time::timeout(Duration::from_secs(2), over.read_to_end(&mut rest)).await;
+        assert_eq!(n.expect("refused connection left open").unwrap(), 0);
+
+        server.abort();
+        let _ = server.await;
+        drop((held, over));
+        let mut hub = hub;
+        for _ in 0..500 {
+            match Arc::try_unwrap(hub) {
+                Ok(hub) => return crate::hub::tests::close(hub),
+                Err(shared) => hub = shared,
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("a connection task outlived its client");
     }
 
     #[tokio::test]

@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -108,22 +108,51 @@ impl DeviceHandle {
         nodes: Vec<PathBuf>,
         paths: ConfigPaths,
     ) -> Result<Self> {
+        Self::spawn_within(model, adapter, events, nodes, paths, SET_TIMEOUT)
+    }
+
+    /// [`Self::spawn`], waiting up to `wait` for the worker to start. Given
+    /// up on, the worker shuts its adapter down once started, and the model
+    /// is [`abandoned`] until then.
+    fn spawn_within(
+        model: &'static Model,
+        adapter: Box<dyn DeviceAdapter>,
+        events: EventTx,
+        nodes: Vec<PathBuf>,
+        paths: ConfigPaths,
+        wait: Duration,
+    ) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let (ready, started) = mpsc::channel();
+        // The caller gave up waiting; the worker reads it under the same
+        // lock it hands its snapshot over with.
+        let gave_up = Arc::new(Mutex::new(false));
+        let given_up = gave_up.clone();
         std::thread::Builder::new()
             .name("hako-dev".into())
             .spawn(move || {
-                let Ok((mut adapter, gate, shared)) =
-                    catch_unwind(AssertUnwindSafe(|| start(adapter, paths, &events)))
-                else {
+                let started = catch_unwind(AssertUnwindSafe(|| start(adapter, paths, &events)));
+                let gave_up = given_up.lock().unwrap_or_else(|p| p.into_inner());
+                let Ok((mut adapter, gate, shared)) = started else {
                     error!("device worker panicked while starting");
+                    if *gave_up {
+                        forget_abandoned(model);
+                    }
                     return;
                 };
-                // The caller gave up waiting: nobody will drive this adapter.
+                // Nobody will drive this adapter; its model is reopened
+                // only once it let go of the device.
+                if *gave_up {
+                    drop(gave_up);
+                    adapter.shutdown();
+                    forget_abandoned(model);
+                    return;
+                }
                 if ready.send(shared.clone()).is_err() {
                     adapter.shutdown();
                     return;
                 }
+                drop(gave_up);
                 let fallback = shared.clone();
                 let ev = events.clone();
                 // A driver bug must not leave a handle that looks connected
@@ -152,9 +181,24 @@ impl DeviceHandle {
                 }
             })
             .context("spawn device thread")?;
-        let snapshot = match started.recv_timeout(SET_TIMEOUT) {
+        let snapshot = match started.recv_timeout(wait) {
             Ok(snapshot) => snapshot,
-            Err(RecvTimeoutError::Timeout) => bail!("the device did not answer while opening"),
+            Err(RecvTimeoutError::Timeout) => {
+                let mut gave_up = gave_up.lock().unwrap_or_else(|p| p.into_inner());
+                match started.try_recv() {
+                    // Handed over just now.
+                    Ok(snapshot) => snapshot,
+                    Err(TryRecvError::Disconnected) => bail!("driver crashed while opening"),
+                    Err(TryRecvError::Empty) => {
+                        *gave_up = true;
+                        ABANDONED
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(model);
+                        bail!("the device did not answer while opening")
+                    }
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => bail!("driver crashed while opening"),
         };
         Ok(Self {
@@ -200,13 +244,6 @@ impl DeviceHandle {
         }
     }
 
-    /// `e` (from `set`) says the worker did not answer at all (wedged or
-    /// stopped), so later writes to it would fail the same way.
-    pub fn unresponsive(e: &anyhow::Error) -> bool {
-        e.downcast_ref::<Refused>()
-            .is_some_and(|r| r.code == "busy" || r.message == STOPPED)
-    }
-
     /// Ask the worker to release the device; the receiver fires when done.
     pub fn shutdown(&self) -> mpsc::Receiver<()> {
         let (ack, done) = mpsc::channel();
@@ -216,6 +253,27 @@ impl DeviceHandle {
 }
 
 const STOPPED: &str = "device worker stopped";
+
+/// Models of workers [`DeviceHandle::spawn`] gave up on that have not shut
+/// their adapter down yet: discovery does not open them again meanwhile
+/// (two adapters on one device).
+static ABANDONED: Mutex<Vec<&'static Model>> = Mutex::new(Vec::new());
+
+/// A worker of `model` that its opener gave up on still holds the device.
+pub fn abandoned(model: &Model) -> bool {
+    ABANDONED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .any(|m| m.same(model))
+}
+
+fn forget_abandoned(model: &'static Model) {
+    let mut list = ABANDONED.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(i) = list.iter().position(|m| std::ptr::eq(*m, model)) {
+        list.swap_remove(i);
+    }
+}
 
 /// (consecutive driver crashes or lost devices, the last one, tick error
 /// last pushed).
@@ -416,12 +474,17 @@ fn run(
         })
     };
     // The hub announces a successful write; a failed one may still have
-    // changed the snapshot (e.g. the driver lost its device).
+    // changed the snapshot (e.g. the driver lost its device), and so has one
+    // that landed after its caller gave up waiting.
     let settle = |result: Result<()>, snap: DeviceSnapshot, reply: Reply| {
-        if let (Some(snap), true) = (publish(snap.clone()), result.is_err()) {
+        let changed = publish(snap.clone());
+        let failed = result.is_err();
+        if let (Some(snap), true) = (&changed, failed) {
+            let _ = events.send(AdapterEvent::Updated(snap.clone()));
+        }
+        if let (Some(snap), Err(_), false) = (changed, reply.send(result.map(|()| snap)), failed) {
             let _ = events.send(AdapterEvent::Updated(snap));
         }
-        let _ = reply.send(result.map(|()| snap));
     };
     let mut next_tick = Instant::now() + adapter.tick_interval();
     let key = adapter.id().key();
@@ -622,11 +685,12 @@ fn check(
         );
         if let Err(e) = gate.enforce(a) {
             if !exempt {
-                bail!(
+                let e = format!(
                     "{} is in save-to-device mode without \"Allow saving to device memory\" and \
                      {e:#}: changes are refused until it leaves it",
                     snap.name
                 );
+                return Err(Refused::new("invalid_value", e).into());
             }
         }
         snap = gate.view(a);
@@ -807,7 +871,8 @@ mod tests {
         assert!(why.contains("save-to-device mode"), "{why}");
 
         // So nothing more is written (to onboard memory) without consent.
-        assert!(set_checked(&mut a, &mut gate, Dpi, SettingValue::Int(400)).is_err());
+        let refused = set_checked(&mut a, &mut gate, Dpi, SettingValue::Int(400)).unwrap_err();
+        assert_eq!(Refused::code(&refused), "invalid_value", "{refused:#}");
         assert!(set_many_checked(&mut a, &mut gate, &[(Dpi, SettingValue::Int(400))]).is_err());
         assert!(a.writes.is_empty() && a.batches.lock().unwrap().is_empty());
         // Leaving the mode is let through (the device's own error comes back).
@@ -1109,6 +1174,126 @@ mod tests {
             }
         }
         assert_eq!(updated, [false]);
+        let _ = std::fs::remove_dir_all(paths.root);
+    }
+
+    /// Takes a write, but its caller gives up meanwhile (it holds the
+    /// reply's receiver and drops it while writing).
+    struct Late(Fake, Option<oneshot::Receiver<Result<DeviceSnapshot>>>);
+
+    impl DeviceAdapter for Late {
+        fn id(&self) -> &DeviceId {
+            self.0.id()
+        }
+        fn snapshot(&self) -> DeviceSnapshot {
+            self.0.snapshot()
+        }
+        fn set(&mut self, key: SettingKey, value: SettingValue) -> Result<()> {
+            self.1.take();
+            self.0.values.insert(key.as_str().into(), value);
+            Ok(())
+        }
+        fn tick(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn shutdown(&mut self) {}
+    }
+
+    #[test]
+    fn a_write_that_lands_after_its_caller_gave_up_is_announced() {
+        let paths = temp_paths("late-set");
+        let (reply, answer) = oneshot::channel();
+        let a = Late(fake(), Some(answer));
+        let gate = Gate::load(paths.clone(), a.id().config_stem());
+        let shared = Arc::new(Mutex::new(gate.view(&a)));
+        let (tx, rx) = mpsc::channel();
+        let (key, value) = (SettingKey::Dpi, SettingValue::Int(400));
+        tx.send(Cmd::Set { key, value, reply }).unwrap();
+        tx.send(Cmd::Shutdown(mpsc::channel().0)).unwrap();
+        let (events, mut sub) = broadcast::channel(16);
+        run(Box::new(a), gate, rx, shared, events);
+        let mut updated = Vec::new();
+        while let Ok(ev) = sub.try_recv() {
+            if let AdapterEvent::Updated(s) = ev {
+                updated.push(s.settings.get("dpi").cloned());
+            }
+        }
+        assert_eq!(updated, [Some(SettingValue::Int(400))]);
+        let _ = std::fs::remove_dir_all(paths.root);
+    }
+
+    /// Hangs in its first `snapshot` (while opening) until released.
+    struct Slow {
+        fake: Fake,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+        shutdowns: Arc<AtomicUsize>,
+    }
+
+    impl DeviceAdapter for Slow {
+        fn id(&self) -> &DeviceId {
+            self.fake.id()
+        }
+        fn snapshot(&self) -> DeviceSnapshot {
+            if let Some(release) = self.release.lock().unwrap().take() {
+                let _ = release.recv();
+            }
+            self.fake.snapshot()
+        }
+        fn set(&mut self, key: SettingKey, value: SettingValue) -> Result<()> {
+            self.fake.set(key, value)
+        }
+        fn tick(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn shutdown(&mut self) {
+            self.shutdowns.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn an_open_given_up_on_shuts_its_adapter_down_before_its_model_reopens() {
+        let paths = temp_paths("abandoned");
+        let model: &'static Model = Box::leak(Box::new(Model {
+            vendor_id: 0x1d50,
+            product_ids: &[0x6a76],
+            kind: DeviceKind::Mouse,
+            name: "Slow",
+            usbfs: false,
+            multi: false,
+            open: |_, _| Ok(Vec::new()),
+        }));
+        let (release, wait) = mpsc::channel();
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let slow = Slow {
+            fake: fake(),
+            release: Mutex::new(Some(wait)),
+            shutdowns: shutdowns.clone(),
+        };
+        let events = broadcast::channel(4).0;
+        let within = Duration::from_millis(50);
+        let e = DeviceHandle::spawn_within(
+            model,
+            Box::new(slow),
+            events,
+            vec![],
+            paths.clone(),
+            within,
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{e:#}").contains("did not answer"), "{e:#}");
+        assert!(
+            abandoned(model),
+            "reopened while its worker holds the device"
+        );
+
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while abandoned(model) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!abandoned(model));
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(paths.root);
     }
 

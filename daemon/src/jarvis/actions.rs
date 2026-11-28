@@ -22,6 +22,10 @@ pub trait Env: Send {
     fn run(&mut self, argv: &[String]) -> Result<String, String>;
     /// Start a program and leave it running (output ignored).
     fn spawn(&mut self, argv: &[String]) -> Result<(), String>;
+    /// Run a launcher (`gio launch`, `xdg-open`) that hands the program off
+    /// and exits: an error when it fails (still running after a while
+    /// counts as started).
+    fn launch(&mut self, argv: &[String]) -> Result<(), String>;
     /// A desktop notification (best effort).
     fn notify(&mut self, summary: &str, body: &str);
     /// Something only the voice service can do (type, keys, dictate, pings).
@@ -77,8 +81,10 @@ impl Actions {
                 let apps = env.apps();
                 let app = apps::pick(&apps, name).ok_or(format!("No app called {name}"))?;
                 let path = app.path.to_string_lossy().into_owned();
-                env.spawn(&argv(&["gio", "launch", &path]))
-                    .or_else(|_| env.spawn(&argv(&["gtk-launch", &app.id])))?;
+                env.launch(&argv(&["gio", "launch", &path])).or_else(|e| {
+                    env.launch(&argv(&["gtk-launch", &app.id]))
+                        .map_err(|e2| format!("{e}; {e2}"))
+                })?;
                 Ok(format!("Opened {}", app.name))
             }
             Action::OpenUrl { url } => {
@@ -91,7 +97,7 @@ impl Actions {
                     .search_url
                     .as_deref()
                     .unwrap_or(DEFAULT_SEARCH_URL);
-                env.spawn(&argv(&[
+                env.launch(&argv(&[
                     "xdg-open",
                     &base.replace("{q}", &url_encode(query)),
                 ]))?;
@@ -339,7 +345,14 @@ impl Actions {
                         env.voice(JarvisOut::Keys(keys.iter().map(|k| k.0).collect()));
                     }
                     UserAction::Type { text } => env.voice(JarvisOut::Type(fill(text, slot))),
-                    UserAction::Open { target } => open(env, &fill(target, slot))?,
+                    UserAction::Open { target } => {
+                        // In a web address the slot is one encoded part of it.
+                        let web = ["https://", "http://"]
+                            .iter()
+                            .any(|p| target.trim_start().starts_with(p));
+                        let slot = slot.map(|s| if web { url_encode(s) } else { s.to_string() });
+                        open(env, &fill(target, slot.as_deref()))?
+                    }
                     UserAction::Profile { name } => return apply_profile(env, &fill(name, slot)),
                 }
                 Ok(format!("Ran \"{said}\""))
@@ -371,7 +384,7 @@ fn open(env: &mut dyn Env, target: &str) -> Result<(), String> {
         Some(rest) => std::env::var("HOME").map_or(t.to_string(), |h| format!("{h}/{rest}")),
         None => t.to_string(),
     };
-    env.spawn(&argv(&["xdg-open", &t]))
+    env.launch(&argv(&["xdg-open", &t]))
 }
 
 fn apply_profile(env: &mut dyn Env, name: &str) -> Result<String, String> {
@@ -593,6 +606,9 @@ pub mod tests {
         pub chatmix: Vec<(f32, f32)>,
         pub ran: Vec<Vec<String>>,
         pub spawned: Vec<Vec<String>>,
+        pub launched: Vec<Vec<String>>,
+        /// Launchers that fail.
+        pub failing: Vec<&'static str>,
         pub notes: Vec<(String, String)>,
         pub voice: Vec<JarvisOut>,
         pub devices: Vec<DeviceSnapshot>,
@@ -646,6 +662,13 @@ pub mod tests {
         }
         fn spawn(&mut self, argv: &[String]) -> Result<(), String> {
             self.spawned.push(argv.to_vec());
+            Ok(())
+        }
+        fn launch(&mut self, argv: &[String]) -> Result<(), String> {
+            self.launched.push(argv.to_vec());
+            if self.failing.contains(&argv[0].as_str()) {
+                return Err(format!("{} failed: exit status: 1", argv[0]));
+            }
             Ok(())
         }
         fn notify(&mut self, summary: &str, body: &str) {
@@ -964,7 +987,7 @@ pub mod tests {
             )
             .is_err());
         assert_eq!(
-            f.spawned,
+            f.launched,
             [
                 argv(&[
                     "xdg-open",
@@ -1006,13 +1029,34 @@ pub mod tests {
             Ok("Opened Firefox".into())
         );
         assert_eq!(
-            f.spawned,
+            f.launched,
             [argv(&[
                 "gio",
                 "launch",
                 "/usr/share/applications/firefox.desktop"
             ])]
         );
+        // gio fails: gtk-launch; both fail: an error, not "Opened".
+        f.launched.clear();
+        f.failing = vec!["gio"];
+        let open = Action::OpenApp {
+            name: "firefox".into(),
+        };
+        assert_eq!(run(&mut f, open.clone()), Ok("Opened Firefox".into()));
+        assert_eq!(f.launched[1], argv(&["gtk-launch", "firefox.desktop"]));
+        f.failing.push("gtk-launch");
+        assert_eq!(
+            run(&mut f, open),
+            Err("gio failed: exit status: 1; gtk-launch failed: exit status: 1".into())
+        );
+        f.failing = vec!["xdg-open"];
+        assert!(run(
+            &mut f,
+            Action::OpenUrl {
+                url: "https://github.com".into()
+            }
+        )
+        .is_err());
         assert!(run(
             &mut f,
             Action::OpenApp {
@@ -1087,12 +1131,10 @@ pub mod tests {
                 &file
             )
             .is_err());
+        assert_eq!(f.spawned, [argv(&["/usr/bin/kitty", "two words"])]);
         assert_eq!(
-            f.spawned,
-            [
-                argv(&["/usr/bin/kitty", "two words"]),
-                argv(&["xdg-open", "https://x.org/two words"])
-            ]
+            f.launched,
+            [argv(&["xdg-open", "https://x.org/two%20words"])]
         );
         assert_eq!(
             f.voice,

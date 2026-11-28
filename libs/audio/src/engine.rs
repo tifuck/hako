@@ -511,14 +511,35 @@ impl Engine {
     }
 }
 
-/// Answer the reply waiting for the sync `seq`; false when none is (one of
+/// Writes waiting for the sync issued after them, by its seq: the proxy
+/// written to and the caller's reply.
+type Writes = HashMap<i32, (u32, Reply)>;
+
+/// Answer the write waiting for the sync `seq`; false when none is (one of
 /// `connect`'s round trips).
-fn sync_done(syncs: &mut HashMap<i32, Reply>, seq: i32) -> bool {
-    let Some(reply) = syncs.remove(&seq) else {
+fn sync_done(syncs: &mut Writes, seq: i32) -> bool {
+    let Some((_, reply)) = syncs.remove(&seq) else {
         return false;
     };
     let _ = reply.send(Ok(0));
     true
+}
+
+/// The server refused a write to `proxy` (its error comes before the done
+/// of the sync behind the write): the writes waiting on it fail with
+/// `error`. False when none was waiting.
+fn write_failed(syncs: &mut Writes, proxy: u32, error: &str) -> bool {
+    let failed: Vec<i32> = syncs
+        .iter()
+        .filter(|(_, (p, _))| *p == proxy)
+        .map(|(&seq, _)| seq)
+        .collect();
+    for seq in &failed {
+        if let Some((_, reply)) = syncs.remove(seq) {
+            let _ = reply.send(Err(error.to_string()));
+        }
+    }
+    !failed.is_empty()
 }
 
 /// A link hako created; dropping it destroys the link.
@@ -609,7 +630,7 @@ fn run(shared: Arc<Shared>, requests: pw::channel::Receiver<Request>) {
 /// go before the registry and core they belong to.
 struct Conn {
     bound: Rc<RefCell<Bound>>,
-    syncs: Rc<RefCell<HashMap<i32, Reply>>>,
+    syncs: Rc<RefCell<Writes>>,
     _core_listener: pw::core::Listener,
     _registry_listener: pw::registry::Listener,
     registry: pw::registry::RegistryRc,
@@ -761,10 +782,10 @@ impl Conn {
         // the async bit that `sync` returns, newer versions keep it.
         let pending = Rc::new(Cell::new(Some(core.sync(0)?.seq())));
         let rounds = Rc::new(Cell::new(0));
-        let syncs: Rc<RefCell<HashMap<i32, Reply>>> = Rc::default();
+        let syncs: Rc<RefCell<Writes>> = Rc::default();
         let core_listener = {
             let (weak, shared, dead) = (core.downgrade(), shared.clone(), dead.clone());
-            let syncs = syncs.clone();
+            let (syncs, refused) = (syncs.clone(), syncs.clone());
             core.add_listener_local()
                 .done(move |id, seq| {
                     if id != pw::core::PW_ID_CORE
@@ -791,11 +812,16 @@ impl Conn {
                 })
                 .error(move |id, _seq, res, message| {
                     // Errors of other objects reach their proxy's listener;
-                    // only a broken connection is fatal.
+                    // only a broken connection is fatal. One for a proxy a
+                    // write waits on is that write's answer.
                     if connection_lost(id, res) {
                         warn!("PipeWire: {message} ({res})");
                         dead.set(true);
-                    } else {
+                    } else if !write_failed(
+                        &mut refused.borrow_mut(),
+                        id,
+                        &format!("{message} ({res})"),
+                    ) {
                         debug!("PipeWire: object {id}: {message} ({res})");
                     }
                 })
@@ -829,58 +855,65 @@ impl Conn {
                 let result = self.registry.destroy_global(id).into_result();
                 let _ = reply.send(result.map(|_| 0).map_err(|e| format!("destroy {id}: {e}")));
             }
-            Request::SetDefaultSink(name, reply) => {
-                let result = match &self.bound.borrow().metadata {
-                    Some((_, _, metadata)) => {
-                        let value = name.as_deref().map(format_default_name);
-                        let kind = value.as_ref().map(|_| "Spa:String:JSON");
-                        metadata.set_property(0, CONFIGURED_SINK, kind, value.as_deref());
-                        // What the server will echo: reads that follow see it.
-                        self.shared.update(|graph| graph.configured_sink = name);
-                        // Answered once a sync issued after the write is
-                        // done (the server handles requests in order): a
-                        // caller that exits next (shutdown) does not lose it.
-                        self.core
-                            .sync(0)
-                            .map(|seq| seq.seq())
-                            .map_err(|e| format!("sync default sink: {e}"))
+            Request::SetDefaultSink(name, reply) => match &self.bound.borrow().metadata {
+                Some((_, _, metadata)) => {
+                    let value = name.as_deref().map(format_default_name);
+                    let kind = value.as_ref().map(|_| "Spa:String:JSON");
+                    metadata.set_property(0, CONFIGURED_SINK, kind, value.as_deref());
+                    // What the server will echo: reads that follow see it.
+                    self.shared.update(|graph| graph.configured_sink = name);
+                    self.reply_after_sync(metadata.upcast_ref().id(), reply);
+                }
+                None => {
+                    let _ = reply.send(Err(
+                        "no default metadata (is WirePlumber running?)".to_string()
+                    ));
+                }
+            },
+            Request::SetTarget(stream, target, reply) => match &self.bound.borrow().metadata {
+                Some((_, _, metadata)) => {
+                    let id = target
+                        .as_deref()
+                        .and_then(|name| self.shared.lock().node_id(name));
+                    for (key, kind, value) in target_properties(target.as_deref(), id) {
+                        metadata.set_property(stream, key, kind, value.as_deref());
                     }
-                    None => Err("no default metadata (is WirePlumber running?)".to_string()),
-                };
-                match result {
-                    Ok(seq) => {
-                        self.syncs.borrow_mut().insert(seq, reply);
+                    self.reply_after_sync(metadata.upcast_ref().id(), reply);
+                }
+                None => {
+                    let _ = reply.send(Err(
+                        "no default metadata (is WirePlumber running?)".to_string()
+                    ));
+                }
+            },
+            Request::SetProps(node, pod, reply) => {
+                match (self.bound.borrow().nodes.get(&node), Pod::from_bytes(&pod)) {
+                    (Some((_, proxy)), Some(pod)) => {
+                        proxy.set_param(spa::param::ParamType::Props, 0, pod);
+                        self.reply_after_sync(proxy.upcast_ref().id(), reply);
                     }
-                    Err(e) => {
-                        let _ = reply.send(Err(e));
+                    (None, _) => {
+                        let _ = reply.send(Err(format!("PipeWire node {node} is gone")));
+                    }
+                    (_, None) => {
+                        let _ = reply.send(Err("invalid Props pod".to_string()));
                     }
                 }
             }
-            Request::SetTarget(stream, target, reply) => {
-                let result = match &self.bound.borrow().metadata {
-                    Some((_, _, metadata)) => {
-                        let id = target
-                            .as_deref()
-                            .and_then(|name| self.shared.lock().node_id(name));
-                        for (key, kind, value) in target_properties(target.as_deref(), id) {
-                            metadata.set_property(stream, key, kind, value.as_deref());
-                        }
-                        Ok(0)
-                    }
-                    None => Err("no default metadata (is WirePlumber running?)".to_string()),
-                };
-                let _ = reply.send(result);
+        }
+    }
+
+    /// Answer a write just made on `proxy` once the server handled it: at the
+    /// done of a sync issued after it (the server handles requests in order;
+    /// a caller that exits next, at shutdown, does not lose it either), or
+    /// with the error the server sends that proxy before.
+    fn reply_after_sync(&self, proxy: u32, reply: Reply) {
+        match self.core.sync(0) {
+            Ok(seq) => {
+                self.syncs.borrow_mut().insert(seq.seq(), (proxy, reply));
             }
-            Request::SetProps(node, pod, reply) => {
-                let result = match (self.bound.borrow().nodes.get(&node), Pod::from_bytes(&pod)) {
-                    (Some((_, proxy)), Some(pod)) => {
-                        proxy.set_param(spa::param::ParamType::Props, 0, pod);
-                        Ok(0)
-                    }
-                    (None, _) => Err(format!("PipeWire node {node} is gone")),
-                    (_, None) => Err("invalid Props pod".to_string()),
-                };
-                let _ = reply.send(result);
+            Err(e) => {
+                let _ = reply.send(Err(format!("sync after a write: {e}")));
             }
         }
     }
@@ -965,12 +998,33 @@ mod tests {
     fn default_sink_reply_waits_for_its_sync() {
         let mut syncs = HashMap::new();
         let (reply, answer) = mpsc::channel();
-        syncs.insert(7, reply);
+        syncs.insert(7, (3, reply));
         assert!(!sync_done(&mut syncs, 6), "another round trip's done");
         assert!(answer.try_recv().is_err());
         assert!(sync_done(&mut syncs, 7));
         assert_eq!(answer.try_recv(), Ok(Ok(0)));
         assert!(syncs.is_empty());
+    }
+
+    /// A server error for the written proxy, ahead of the sync's done, is
+    /// the write's answer; other proxies' writes still wait.
+    #[test]
+    fn a_refused_write_fails_its_reply() {
+        let mut syncs = HashMap::new();
+        let (refused, refused_answer) = mpsc::channel();
+        let (other, other_answer) = mpsc::channel();
+        syncs.insert(7, (3, refused));
+        syncs.insert(8, (4, other));
+        assert!(!write_failed(&mut syncs, 5, "no"), "nothing waits on it");
+        assert!(write_failed(&mut syncs, 3, "not permitted (-1)"));
+        assert_eq!(
+            refused_answer.try_recv(),
+            Ok(Err("not permitted (-1)".to_string()))
+        );
+        assert!(!sync_done(&mut syncs, 7), "answered already");
+        assert!(other_answer.try_recv().is_err());
+        assert!(sync_done(&mut syncs, 8));
+        assert_eq!(other_answer.try_recv(), Ok(Ok(0)));
     }
 
     fn port(node: u32, name: &str, direction: Direction) -> Port {

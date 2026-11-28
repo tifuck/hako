@@ -14,7 +14,7 @@
 use crate::drivers::EventTx;
 use anyhow::{Context, Result};
 use hako_audio::mixer::{
-    apps, devices, starter_scene, Detected, MixerGraph, Naming, Side, StripKey,
+    apps, devices, devices_now, starter_scene, Detected, MixerGraph, Naming, Side, StripKey,
 };
 use hako_audio::{AudioService, CHATMIX_GAME};
 use hako_core::catalog::SettingKey;
@@ -45,6 +45,8 @@ const RESTART_FIRST: Duration = Duration::from_secs(1);
 const RESTART_MAX: Duration = Duration::from_secs(30);
 /// An engine that ran this long since its last crash starts over at `RESTART_FIRST`.
 const RECOVERED_AFTER: Duration = Duration::from_secs(60);
+/// Crashes in a row after which the engine stays down until the next edit.
+const MAX_CRASHES: u32 = 5;
 /// A failed `AudioService::mixer_default` is tried again after this.
 const DEFAULT_RETRY: Duration = Duration::from_secs(5);
 
@@ -164,10 +166,11 @@ impl MixerService {
         let (tx, rx) = mpsc::channel();
         let actor = Actor {
             graph: MixerGraph::new(Naming::daemon(), latency),
-            file: MixerFile::default(),
+            file: None,
             dial: audio.chatmix_dial(),
             handed_over: false,
             suppressed: false,
+            stopping: false,
             game: None,
             game_failed: None,
             latency,
@@ -386,7 +389,7 @@ fn starter(
     line_in: (bool, Option<u8>),
 ) -> Result<Scene> {
     let (devices, default_sink) =
-        devices(&[]).context("the starter layout needs the audio devices")?;
+        devices_now(&[]).context("the starter layout needs the audio devices")?;
     let aux = load_app_config(paths).map(|c| c.aux).unwrap_or_default();
     let headset = audio.chatmix_sink();
     let live = starter_scene(&Detected {
@@ -600,7 +603,9 @@ fn is_fader(op: &MixerOp) -> bool {
 
 /// Runs the actor. A panic (a bug in graph code) must not leave the mixer
 /// dead with ChatMix handed over: ChatMix comes back, the owner is told, and
-/// the actor restarts with a fresh graph after a backoff.
+/// the actor restarts with a fresh graph after a backoff (after
+/// `MAX_CRASHES` in a row, at the next edit). A crash while hakod stops is
+/// not restarted.
 fn supervise(mut actor: Actor, rx: mpsc::Receiver<Cmd>) {
     let mut crashes = 0;
     let mut backlog = VecDeque::new();
@@ -613,27 +618,44 @@ fn supervise(mut actor: Actor, rx: mpsc::Receiver<Cmd>) {
         {
             return;
         }
-        if started.elapsed() >= RECOVERED_AFTER {
-            crashes = 0;
+        if actor.stopping || lock(&actor.shared.cache).stopped {
+            // The graph goes (again, if its teardown panicked); nothing
+            // comes back up, ChatMix neither: hakod is stopping.
+            error!("mixer engine crashed while stopping");
+            if catch_unwind(AssertUnwindSafe(|| actor.graph.teardown())).is_err() {
+                error!("mixer engine: tearing down the crashed graph failed");
+            }
+            lock(&actor.shared.status).running = false;
+            return;
         }
-        let wait = RESTART_FIRST
-            .saturating_mul(1 << crashes.min(5))
-            .min(RESTART_MAX);
-        crashes += 1;
-        error!("mixer engine crashed; restarting it in {wait:?}");
+        let wait = restart_wait(&mut crashes, started.elapsed());
+        match wait {
+            Some(wait) => error!("mixer engine crashed; restarting it in {wait:?}"),
+            None => error!(
+                "mixer engine crashed {crashes} times in a row; it restarts at the next edit"
+            ),
+        }
         let (audio, shared) = (actor.audio.clone(), actor.shared.clone());
         if catch_unwind(AssertUnwindSafe(|| actor.recover(wait))).is_err() {
             error!("mixer engine: recovering from a crash failed; stopped");
             lock(&shared.status).running = false;
-            if !matches!(
+            let handed_back = matches!(
                 catch_unwind(AssertUnwindSafe(|| audio.hand_over(false))),
                 Ok(Ok(()))
-            ) {
+            );
+            if !handed_back {
                 warn!("mixer engine stopped: ChatMix could not be handed back");
             }
             let _ = shared.events.send(AdapterEvent::Error {
                 device: None,
-                message: "Mixer: the engine crashed and could not recover; restart hakod".into(),
+                message: format!(
+                    "Mixer: the engine crashed and could not recover; restart hakod{}",
+                    if handed_back {
+                        ""
+                    } else {
+                        " (ChatMix could not be brought back)"
+                    }
+                ),
             });
             return;
         }
@@ -643,18 +665,48 @@ fn supervise(mut actor: Actor, rx: mpsc::Receiver<Cmd>) {
     }
 }
 
-/// Wait out a crashed engine's backoff. Its graph is down already, so a
-/// teardown is answered at once; other commands wait in `backlog` for the
-/// restart. `false`: stopped.
+/// The wait before restarting an engine that crashed after running for
+/// `ran` (`crashes`: in a row, counted here); `None` after `MAX_CRASHES`:
+/// it stays down until the next edit, which gets one try.
+fn restart_wait(crashes: &mut u32, ran: Duration) -> Option<Duration> {
+    if ran >= RECOVERED_AFTER {
+        *crashes = 0;
+    }
+    let wait = RESTART_FIRST
+        .saturating_mul(1 << (*crashes).min(5))
+        .min(RESTART_MAX);
+    *crashes += 1;
+    (*crashes < MAX_CRASHES).then_some(wait)
+}
+
+/// Queue `cmd` for the restart; a dial report replaces one right before it
+/// (each would be a full sync).
+fn queue(backlog: &mut VecDeque<Cmd>, cmd: Cmd) {
+    if let (Cmd::Dial(game, chat), Some(Cmd::Dial(last_game, last_chat))) =
+        (&cmd, backlog.back_mut())
+    {
+        (*last_game, *last_chat) = (*game, *chat);
+        return;
+    }
+    backlog.push_back(cmd);
+}
+
+/// Wait out a crashed engine's backoff (`None`: until the next edit). Its
+/// graph is down already, so a teardown is answered at once; other commands
+/// wait in `backlog` for the restart. `false`: stopped.
 fn back_off(
     actor: &mut Actor,
     rx: &mpsc::Receiver<Cmd>,
-    wait: Duration,
+    wait: Option<Duration>,
     backlog: &mut VecDeque<Cmd>,
 ) -> bool {
-    let until = Instant::now() + wait;
+    let until = wait.map(|wait| Instant::now() + wait);
     loop {
-        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        let cmd = match until {
+            Some(until) => rx.recv_timeout(until.saturating_duration_since(Instant::now())),
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match cmd {
             Ok(Cmd::Shutdown(reply)) => {
                 let _ = reply.send(());
                 return false;
@@ -664,7 +716,7 @@ fn back_off(
                 for cmd in std::mem::take(backlog) {
                     match cmd {
                         Cmd::Apply(file, done) => {
-                            actor.file = file;
+                            actor.file = Some(file);
                             if let Some(done) = done {
                                 let _ = done.send(());
                             }
@@ -675,7 +727,11 @@ fn back_off(
                 actor.reset();
                 let _ = reply.send(());
             }
-            Ok(cmd) => backlog.push_back(cmd),
+            Ok(cmd @ Cmd::Apply(..)) if until.is_none() => {
+                backlog.push_back(cmd);
+                return true;
+            }
+            Ok(cmd) => queue(backlog, cmd),
             Err(RecvTimeoutError::Timeout) => return true,
             Err(RecvTimeoutError::Disconnected) => return false,
         }
@@ -727,12 +783,16 @@ fn latest_dial(mut dial: (f32, f32), rx: &mpsc::Receiver<Cmd>) -> ((f32, f32), O
 /// Owns the graph; every PipeWire change happens on its thread.
 struct Actor {
     graph: MixerGraph,
-    file: MixerFile,
+    /// `None` until the first `Apply` (`mixer.toml` was unreadable at
+    /// start): nothing is built or published.
+    file: Option<MixerFile>,
     dial: (f32, f32),
     /// ChatMix is the mixer's (`AudioService::hand_over`).
     handed_over: bool,
     /// Torn down by the kill-switch.
     suppressed: bool,
+    /// Stopping (`Shutdown`, or the service went): a crash is not restarted.
+    stopping: bool,
     /// Last told `AudioService::mixer_default` (a `Hako_Game` input is up).
     game: Option<bool>,
     /// Telling it failed: why (pushed once), and when it is tried again.
@@ -756,7 +816,7 @@ impl Actor {
             };
             match cmd {
                 Ok(Cmd::Apply(file, reply)) => {
-                    self.file = file;
+                    self.file = Some(file);
                     self.suppressed = false;
                     self.sync();
                     self.publish();
@@ -783,6 +843,7 @@ impl Actor {
                     let _ = reply.send(());
                 }
                 Ok(Cmd::Shutdown(reply)) => {
+                    self.stopping = true;
                     self.graph.teardown();
                     let _ = reply.send(());
                     return;
@@ -790,7 +851,10 @@ impl Actor {
                 #[cfg(test)]
                 Ok(Cmd::Panic(_reply)) => panic!("mixer engine test crash"),
                 Err(RecvTimeoutError::Timeout) => self.sync(),
-                Err(RecvTimeoutError::Disconnected) => return self.graph.teardown(),
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.stopping = true;
+                    return self.graph.teardown();
+                }
             }
             self.shared.flush(false);
             self.publish();
@@ -801,8 +865,9 @@ impl Actor {
     /// ChatMix is handed back, but stays down too (`reset_all`) until its
     /// headset (re)connects.
     fn reset(&mut self) {
-        self.graph.teardown();
+        // Before the teardown: one that panics stays down at the restart.
         self.suppressed = true;
+        self.graph.teardown();
         // The kill-switch drops the default-sink claim too.
         self.game = None;
         if std::mem::take(&mut self.handed_over) {
@@ -810,15 +875,26 @@ impl Actor {
             if let Err(e) = self.audio.reset_all() {
                 warn!("mixer reset: {e:#}");
             }
-            if let Err(e) = self.audio.hand_over(false) {
-                warn!("mixer reset: {e:#}");
-            }
+            self.hand_back("mixer reset");
+        }
+    }
+
+    /// Give ChatMix back. `hand_over` marks its error seen (as for a caller
+    /// that is told), so a failure is pushed from here.
+    fn hand_back(&self, why: &str) {
+        if let Err(e) = self.audio.hand_over(false) {
+            warn!("{why}: {e:#}");
+            let _ = self.shared.events.send(AdapterEvent::Error {
+                device: None,
+                message: format!("Mixer: ChatMix could not be brought back: {e:#}"),
+            });
         }
     }
 
     /// After a crash: the graph's processes go (a fresh graph is built at
     /// the next sync), ChatMix is handed back, the status says not running.
-    fn recover(&mut self, wait: Duration) {
+    /// `wait`: until the restart (`None`: the next edit).
+    fn recover(&mut self, wait: Option<Duration>) {
         // Gone before ChatMix comes back (same sink names). Its teardown runs
         // on state that just panicked: a panic there keeps nothing handed over.
         let mut old = std::mem::replace(
@@ -836,23 +912,41 @@ impl Actor {
         self.game = None;
         let handed_back = std::mem::take(&mut self.handed_over);
         if handed_back {
-            if let Err(e) = self.audio.hand_over(false) {
-                warn!("mixer crashed: {e:#}");
+            // A kill-switch that crashed: ChatMix stays down, as `reset`
+            // leaves it.
+            if self.suppressed {
+                if let Err(e) = self.audio.reset_all() {
+                    warn!("mixer crashed: {e:#}");
+                }
             }
+            self.hand_back("mixer crashed");
         }
         lock(&self.shared.status).running = false;
         lock(&self.shared.meters).clear();
-        let _ = self.shared.events.send(AdapterEvent::Error {
-            device: None,
-            message: format!(
+        let chatmix_back = handed_back && !self.suppressed;
+        let message = match wait {
+            Some(wait) => format!(
                 "Mixer: the engine crashed; it restarts in {} s{}",
                 wait.as_secs(),
-                if handed_back {
+                if chatmix_back {
                     " (ChatMix is back on its own until then)"
                 } else {
                     ""
                 }
             ),
+            None => format!(
+                "Mixer: the engine crashed {MAX_CRASHES} times in a row; it stays off until the \
+                 mixer is changed again{}",
+                if chatmix_back {
+                    " (ChatMix is back on its own)"
+                } else {
+                    ""
+                }
+            ),
+        };
+        let _ = self.shared.events.send(AdapterEvent::Error {
+            device: None,
+            message,
         });
     }
 
@@ -863,16 +957,17 @@ impl Actor {
         if self.suppressed {
             return;
         }
-        if !self.file.enabled {
+        let Some(file) = &self.file else {
+            return;
+        };
+        if !file.enabled {
             if !self.graph.is_empty() || self.graph.running() {
                 self.graph.teardown();
             }
             if self.handed_over {
                 self.handed_over = false;
                 self.game = None;
-                if let Err(e) = self.audio.hand_over(false) {
-                    warn!("mixer off: {e:#}");
-                }
+                self.hand_back("mixer off");
             }
             return;
         }
@@ -884,7 +979,7 @@ impl Actor {
             // Dial moves while ChatMix was not ours were not forwarded.
             self.dial = self.audio.chatmix_dial();
         }
-        let live = &self.file.live;
+        let live = &file.live;
         self.graph.reconcile(live, self.dial);
         let game = live.inputs.iter().any(|i| {
             matches!(&i.kind, InputKind::Virtual { node_name, .. } if node_name == CHATMIX_GAME)
@@ -908,7 +1003,11 @@ impl Actor {
     /// Publish status and meter nodes; send `MixerUpdated` if anything changed.
     /// A failed device or app listing keeps the lists published before.
     fn publish(&mut self) {
-        let live = &self.file.live;
+        // Nothing before a file came (`GetMixer` says why).
+        let Some(file) = &self.file else {
+            return;
+        };
+        let live = &file.live;
         let mut created: Vec<&str> = self.graph.node_names();
         created.extend(live.inputs.iter().filter_map(|i| match &i.kind {
             InputKind::Virtual { node_name, .. } => Some(node_name.as_str()),
@@ -949,7 +1048,7 @@ impl Actor {
             .collect();
         *lock(&self.shared.status) = status.clone();
         let state = MixerState {
-            file: self.file.clone(),
+            file: file.clone(),
             status,
         };
         let mut sent = lock(&self.shared.sent);
@@ -1075,6 +1174,125 @@ mod tests {
             started.elapsed()
         );
         let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    /// A crash while hakod stops is not restarted: nothing comes back up.
+    #[test]
+    fn a_crash_while_stopping_is_not_restarted() {
+        let paths = paths("crash-stopping");
+        let (mixer, mut events) = service(&paths);
+        lock(&mixer.shared.cache).stopped = true;
+        let (reply, done) = mpsc::channel();
+        mixer.tx.send(Cmd::Panic(reply)).unwrap();
+        assert_eq!(done.recv(), Err(mpsc::RecvError));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while mixer.tx.send(Cmd::Latency(256)).is_ok() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            mixer.tx.send(Cmd::Latency(256)).is_err(),
+            "the engine is gone"
+        );
+        let restarts = std::iter::from_fn(|| events.try_recv().ok()).any(
+            |e| matches!(e, AdapterEvent::Error { message, .. } if message.contains("restarts")),
+        );
+        assert!(!restarts);
+        mixer.shutdown();
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    /// An actor that never builds anything (no file, a test graph).
+    fn actor(paths: &ConfigPaths) -> Actor {
+        let (events, _) = broadcast::channel(8);
+        let naming = Naming {
+            nodes: "hako-test-actor-".into(),
+            files: "hako-test-actor-".into(),
+            args: String::new(),
+        };
+        Actor {
+            graph: MixerGraph::new(naming, 256),
+            file: None,
+            dial: (1.0, 1.0),
+            handed_over: false,
+            suppressed: false,
+            stopping: false,
+            game: None,
+            game_failed: None,
+            latency: 256,
+            listing_failed: None,
+            audio: Arc::new(AudioService::new()),
+            shared: Arc::new(Shared {
+                paths: paths.clone(),
+                cache: Mutex::default(),
+                status: Mutex::default(),
+                meters: Mutex::default(),
+                events,
+                sent: Mutex::default(),
+            }),
+        }
+    }
+
+    /// After `MAX_CRASHES` in a row the engine stays down until an edit
+    /// (one try each); a stop is answered at once.
+    #[test]
+    fn a_crashing_engine_gives_up_until_the_next_edit() {
+        let mut crashes = 0;
+        let waits: Vec<_> = (0..MAX_CRASHES)
+            .map(|_| restart_wait(&mut crashes, Duration::ZERO))
+            .collect();
+        let secs = |s| Some(Duration::from_secs(s));
+        assert_eq!(waits, [secs(1), secs(2), secs(4), secs(8), None]);
+        assert_eq!(restart_wait(&mut crashes, Duration::ZERO), None);
+        assert_eq!(
+            restart_wait(&mut crashes, RECOVERED_AFTER),
+            Some(RESTART_FIRST),
+            "ran long enough: starts over"
+        );
+
+        let paths = paths("given-up");
+        let mut actor = actor(&paths);
+        let (tx, rx) = mpsc::channel();
+        let (reply, done) = mpsc::channel();
+        for cmd in [
+            Cmd::Dial(0.5, 1.0),
+            Cmd::Latency(64),
+            Cmd::Apply(MixerFile::default(), Some(reply)),
+            Cmd::Latency(128),
+        ] {
+            tx.send(cmd).unwrap();
+        }
+        let mut backlog = VecDeque::new();
+        assert!(back_off(&mut actor, &rx, None, &mut backlog));
+        assert!(matches!(
+            backlog.make_contiguous(),
+            [Cmd::Dial(..), Cmd::Latency(64), Cmd::Apply(..)]
+        ));
+        assert!(done.try_recv().is_err(), "the restarted engine answers it");
+        let (reply, done) = mpsc::channel();
+        tx.send(Cmd::Shutdown(reply)).unwrap();
+        assert!(!back_off(&mut actor, &rx, None, &mut backlog));
+        assert_eq!(done.try_recv(), Ok(()));
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    /// Dial reports queued during a backoff collapse into the last of each
+    /// run; the order of the rest is kept.
+    #[test]
+    fn dial_reports_queued_in_a_backoff_collapse() {
+        let mut backlog = VecDeque::new();
+        for cmd in [
+            Cmd::Dial(0.1, 1.0),
+            Cmd::Dial(0.2, 1.0),
+            Cmd::Latency(64),
+            Cmd::Dial(0.3, 1.0),
+            Cmd::Dial(0.4, 1.0),
+        ] {
+            queue(&mut backlog, cmd);
+        }
+        assert!(matches!(
+            backlog.make_contiguous(),
+            [Cmd::Dial(0.2, 1.0), Cmd::Latency(64), Cmd::Dial(0.4, 1.0)]
+        ));
     }
 
     /// A burst of dial reports is one sync with the last; whatever came
@@ -1547,8 +1765,12 @@ mod tests {
     fn an_unreadable_file_is_an_error_not_replaced() {
         let paths = paths("broken");
         std::fs::write(mixer_path(&paths), "version = \"x\"").unwrap();
-        let (mixer, _events) = service(&paths);
+        let (mixer, mut events) = service(&paths);
         assert!(mixer.state().is_err());
+        // No file: no heal publishes an empty mixer meanwhile.
+        std::thread::sleep(HEAL * 2);
+        assert!(!std::iter::from_fn(|| events.try_recv().ok())
+            .any(|e| matches!(e, AdapterEvent::MixerUpdated(_))));
         assert!(matches!(mixer.patch(&[b1()]), Err(PatchError::Io(_))));
         assert_eq!(
             std::fs::read_to_string(mixer_path(&paths)).unwrap(),

@@ -50,6 +50,8 @@ const GRAB_RETRY: Duration = Duration::from_millis(250);
 /// Held-key retries before the wait is reported and slows to [`OPEN_RETRY`].
 const HELD_REPORT_AFTER: u32 = 20;
 const OPEN_RETRY: Duration = Duration::from_secs(2);
+/// Failed grabs back off from [`OPEN_RETRY`] up to this.
+const OPEN_RETRY_MAX: Duration = Duration::from_secs(60);
 /// A capture / record session that nobody ends is dropped after this.
 const SESSION_LIMIT: Duration = Duration::from_secs(120);
 /// How often a session checks it may still read its nodes.
@@ -559,6 +561,8 @@ struct Slot {
     retry: Instant,
     /// Grab attempts in a row that found a key held down.
     held_retries: u32,
+    /// Grabs in a row that failed ([`Slot::back_off`]).
+    failures: u32,
     /// Grabbed without a node another slot held ([`Pick::Shared`]).
     left_shared: bool,
 }
@@ -571,6 +575,14 @@ impl Slot {
         let report = self.held_retries >= HELD_REPORT_AFTER;
         self.retry = now + if report { OPEN_RETRY } else { GRAB_RETRY };
         report
+    }
+
+    /// A grab failed (another program holds the device: keyd, kanata,
+    /// Steam): retry after [`OPEN_RETRY`], doubling up to [`OPEN_RETRY_MAX`].
+    fn back_off(&mut self, now: Instant) {
+        let wait = OPEN_RETRY.saturating_mul(1 << self.failures.min(5));
+        self.retry = now + wait.min(OPEN_RETRY_MAX);
+        self.failures = self.failures.saturating_add(1);
     }
 }
 
@@ -719,6 +731,7 @@ impl Worker {
                             paths: Vec::new(),
                             retry: Instant::now(),
                             held_retries: 0,
+                            failures: 0,
                             left_shared: false,
                         });
                     } else if self.slots[idx].id != id || self.slots[idx].kind != kind {
@@ -1002,6 +1015,7 @@ impl Worker {
 
     fn try_grab(&mut self, idx: usize, now: Instant) {
         let (mut excluded, mut shared) = (0, 0);
+        let mut unopened = Vec::new();
         let held: Vec<PathBuf> = (self.slots.iter().enumerate())
             .filter(|(i, _)| *i != idx)
             .flat_map(|(_, s)| s.paths.iter().cloned())
@@ -1011,7 +1025,16 @@ impl Worker {
         let slot = &self.slots[idx];
         let nodes: Vec<(PathBuf, Device)> = event_nodes(slot.id.vendor_id, &slot.pids)
             .into_iter()
-            .filter_map(|path| Device::open(&path).ok().map(|dev| (path, dev)))
+            .filter_map(|path| match Device::open(&path) {
+                Ok(dev) => Some((path, dev)),
+                // Gone since sysfs listed it (unplugged).
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    debug!("open {} ({}): {e}", path.display(), slot.id.key());
+                    unopened.push((path, e));
+                    None
+                }
+            })
             .filter(|(path, dev)| {
                 match pick(slot.kind, node_keys(slot, dev), held.contains(path)) {
                     Pick::Grab => true,
@@ -1033,6 +1056,7 @@ impl Worker {
             // Present but unreadable (no udev rule for this device), or
             // never grabbed: say so, or the bindings silently do nothing.
             let msg = unreadable_message(&unreadable_nodes(slot.id.vendor_id, &slot.pids))
+                .or_else(|| unopened_message(&unopened))
                 .or_else(|| left_out_message(false, excluded, shared));
             if let Some(msg) = msg {
                 self.report(idx, msg);
@@ -1066,14 +1090,10 @@ impl Worker {
                     Ok(()) => grabbed.push((path, dev, at)),
                     Err(e) => {
                         let _ = dev.ungrab();
-                        warn!("non-blocking {} ({}): {e}", slot.id.key(), path.display());
-                        err = Some(format!("grab {}: {e}", path.display()));
+                        err = Some(format!("grab {}: non-blocking: {e}", path.display()));
                     }
                 },
-                Err(e) => {
-                    warn!("grab {} ({}): {e}", slot.id.key(), path.display());
-                    err = Some(format!("grab {}: {e}", path.display()));
-                }
+                Err(e) => err = Some(format!("grab {}: {e}", path.display())),
             }
         }
         // All or nothing: a node left out would bypass the remaps, and a
@@ -1086,13 +1106,26 @@ impl Worker {
                 let _ = dev.ungrab();
             }
             match (err, held) {
-                (Some(e), _) => self.report(idx, e),
+                (Some(e), _) => {
+                    self.slots[idx].back_off(now);
+                    // Logged when it changes, not on every retry.
+                    if self.report(idx, e.clone()) {
+                        warn!("{}: {e}", self.slots[idx].id.key());
+                    }
+                }
                 (None, Some(code)) => self.wait_for_release(idx, code, now),
                 (None, None) => {}
             }
             return;
         }
         for (path, mut dev, at) in grabbed {
+            // A release queued between the last listener read and the grab
+            // was read by no one: the matcher would keep the key down.
+            if let (Some(hk), Some(node)) = (&self.hotkeys, node_number(&path)) {
+                if let Some(down) = held_keys(&dev) {
+                    hk.resync(node, &down, now);
+                }
+            }
             // Queued since the node was opened: what came before the grab
             // reached the compositor, the rest is ours.
             let mut fresh = Vec::new();
@@ -1121,6 +1154,7 @@ impl Worker {
             slot.paths.push(path);
         }
         slot.held_retries = 0;
+        slot.failures = 0;
         slot.left_shared = shared > 0;
         info!(
             "grabbed {} evdev node(s) of {} for remaps",
@@ -1129,7 +1163,8 @@ impl Worker {
         );
         self.update(idx, |d| {
             d.grabbed = true;
-            d.last_error = left_out_message(true, excluded, shared);
+            d.last_error =
+                unopened_message(&unopened).or_else(|| left_out_message(true, excluded, shared));
         });
     }
 
@@ -1144,12 +1179,14 @@ impl Worker {
         }
     }
 
-    /// Set `last_error` unless it already says `msg` (each retry repeats it).
-    fn report(&self, idx: usize, msg: String) {
+    /// Set `last_error` unless it already says `msg` (each retry repeats it);
+    /// true when it changed.
+    fn report(&self, idx: usize, msg: String) -> bool {
         let changed = lock(&self.inner).devices[idx].last_error.as_deref() != Some(msg.as_str());
         if changed {
             self.update(idx, |d| d.last_error = Some(msg));
         }
+        changed
     }
 
     /// A virtual device that declares every axis of `nodes` (uinput drops
@@ -1315,7 +1352,7 @@ impl Worker {
         }
         for idx in dead {
             self.ungrab(idx);
-            self.slots[idx].retry = now + OPEN_RETRY;
+            self.slots[idx].back_off(now);
         }
     }
 
@@ -1561,6 +1598,23 @@ fn unreadable_message(blocked: &[PathBuf]) -> Option<String> {
         first.display(),
         blocked.len()
     ))
+}
+
+/// What to tell the user about nodes of the device `try_grab` could not open
+/// (none: `None`): bindings on their keys do nothing.
+fn unopened_message(unopened: &[(PathBuf, std::io::Error)]) -> Option<String> {
+    let blocked: Vec<PathBuf> = (unopened.iter())
+        .filter(|(_, e)| e.kind() == std::io::ErrorKind::PermissionDenied)
+        .map(|(p, _)| p.clone())
+        .collect();
+    unreadable_message(&blocked).or_else(|| {
+        let (path, e) = unopened.first()?;
+        Some(format!(
+            "Cannot open {} ({} input node(s)): {e}. Remaps do not apply to its keys.",
+            path.display(),
+            unopened.len()
+        ))
+    })
 }
 
 /// `/dev/input/event*` nodes of `vendor` + one of `pids` (sysfs).
@@ -2501,6 +2555,7 @@ mod tests {
             paths: Vec::new(),
             retry: Instant::now(),
             held_retries: 0,
+            failures: 0,
             left_shared: false,
         };
         let mut worker = Worker {
@@ -2568,6 +2623,7 @@ mod tests {
             paths: Vec::new(),
             retry: t0,
             held_retries: 0,
+            failures: 0,
             left_shared: false,
         };
         for _ in 1..HELD_REPORT_AFTER {
@@ -2576,6 +2632,39 @@ mod tests {
         }
         assert!(slot.key_held(t0));
         assert_eq!(slot.retry, t0 + OPEN_RETRY);
+
+        // Failed grabs (another program holds the device) back off.
+        let waits: Vec<u64> = (0..7)
+            .map(|_| {
+                slot.back_off(t0);
+                (slot.retry - t0).as_secs()
+            })
+            .collect();
+        assert_eq!(waits, [2, 4, 8, 16, 32, 60, 60]);
+    }
+
+    #[test]
+    fn nodes_that_cannot_be_opened_are_reported() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(unopened_message(&[]), None);
+        let denied = [(
+            PathBuf::from("/dev/input/event7"),
+            Error::from(ErrorKind::PermissionDenied),
+        )];
+        let msg = unopened_message(&denied).unwrap();
+        assert!(
+            msg.contains("/dev/input/event7") && msg.contains("udev"),
+            "{msg}"
+        );
+        let busy = [(
+            PathBuf::from("/dev/input/event8"),
+            Error::from_raw_os_error(libc::EMFILE),
+        )];
+        let msg = unopened_message(&busy).unwrap();
+        assert!(
+            msg.contains("/dev/input/event8") && msg.contains("Remaps do not apply"),
+            "{msg}"
+        );
     }
 
     #[test]

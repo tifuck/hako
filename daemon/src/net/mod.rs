@@ -452,7 +452,7 @@ impl Shared {
                             .find(|e| &e.session.id == id)
                             .map(|e| e.session.clone());
                         if let Some(s) = found {
-                            self.close(&s, Some(&Control::Bye));
+                            self.leave(&s);
                         }
                     }
                     NetOp::SetJitter { id, jitter_ms } => {
@@ -585,7 +585,7 @@ impl Shared {
         });
     }
 
-    /// Bye to every peer, close their nodes, stop the threads.
+    /// Goodbye to every peer (`leave`), close their nodes, stop the threads.
     fn down(&self) {
         let Some(live) = lock(&self.inner).live.take() else {
             return;
@@ -601,7 +601,7 @@ impl Shared {
             .map(|e| e.session.clone())
             .collect();
         for s in sessions {
-            self.close(&s, Some(&Control::Bye));
+            self.leave(&s);
         }
         for thread in live.threads {
             let _ = thread.join();
@@ -629,13 +629,13 @@ impl Shared {
                     continue;
                 }
             };
-            // One thread per connection; past `MAX_HANDSHAKES` still in
-            // their handshake (`MAX_HANDSHAKES_PER_IP` from its address),
-            // new ones are dropped.
+            // One thread per connection; past `MAX_HANDSHAKES_PER_IP` still
+            // in their handshake from its address, new ones are dropped (past
+            // `MAX_HANDSHAKES` in all, an older one is: `Slot::take`).
             let Ok(from) = stream.peer_addr() else {
                 continue;
             };
-            let Some(slot) = Slot::take(&handshakes, from.ip()) else {
+            let Some(slot) = Slot::take(&handshakes, from.ip(), stream.try_clone().ok()) else {
                 debug!("net: incoming {from}: too many handshakes");
                 continue;
             };
@@ -1001,6 +1001,8 @@ impl Shared {
         entry.fresh = fresh;
         inner.seen_at.insert(s.key.clone(), s.addr);
         inner.redial.remove(&s.key);
+        // Paired since it was denied: its reconnects are not refused.
+        inner.denied.remove(&s.key);
         drop(inner);
         drop(old);
         self.publish();
@@ -1050,6 +1052,20 @@ impl Shared {
         // `try_send` would skip it during a ping.
         let _ = s.send(&Control::Denied);
         self.close(s, None);
+    }
+
+    /// Close `s` with its stage's `goodbye` (a `Denied` through `undo`).
+    fn leave(&self, s: &Arc<Session>) {
+        let bye = lock(&self.inner)
+            .sessions
+            .get(&s.key)
+            .filter(|e| Arc::ptr_eq(&e.session, s))
+            .map_or(Control::Bye, |e| goodbye(e.stage));
+        if bye == Control::Denied {
+            self.undo(s);
+        } else {
+            self.close(s, Some(&bye));
+        }
     }
 
     /// Undo the pin `s`'s pairing made: the other side did not complete it.
@@ -1137,7 +1153,7 @@ impl Shared {
             Err(e) => debug!("net: {}: disconnected: {e:#}", s.name),
             Ok(why) => debug!("net: {}: {why}", s.name),
         }
-        self.close(s, Some(&Control::Bye));
+        self.leave(s);
     }
 
     /// Tell the peer (`msg`), disconnect and drop the session. An incoming
@@ -1258,11 +1274,7 @@ impl Shared {
                         return None;
                     }
                     // Not confirmed in time: the other side unpins.
-                    let bye = match e.stage {
-                        Stage::Confirm => Control::Denied,
-                        _ => Control::Bye,
-                    };
-                    Some((e.session.clone(), e.stage, bye, silent))
+                    Some((e.session.clone(), e.stage, goodbye(e.stage), silent))
                 })
                 .collect();
             inner
@@ -1561,6 +1573,15 @@ fn admission(
     }
 }
 
+/// What a session in `stage` is closed with: `Denied` for a `Confirm` (the
+/// other side accepted and pinned this machine: it unpins again), else `Bye`.
+fn goodbye(stage: Stage) -> Control {
+    match stage {
+        Stage::Confirm => Control::Denied,
+        _ => Control::Bye,
+    }
+}
+
 /// Whether the new session `s` replaces `old`, its key's session (`own`:
 /// this machine's key). Dialled the same way: an answered one does (the
 /// machine dialling again lost the old one: it restarted without Bye), a
@@ -1760,7 +1781,7 @@ fn load_identity(paths: &ConfigPaths) -> Result<Option<Identity>> {
     match std::fs::read_to_string(&path) {
         Ok(text) => {
             // Others could read it (copied, restored from a backup): kept,
-            // and made owner-only again.
+            // and made owner-only again; refused while others still can.
             let mode = std::fs::metadata(&path)
                 .with_context(|| format!("{}", path.display()))?
                 .permissions()
@@ -1773,6 +1794,14 @@ fn load_identity(paths: &ConfigPaths) -> Result<Option<Identity>> {
                 );
                 let tightened = std::fs::Permissions::from_mode(0o600);
                 if let Err(e) = std::fs::set_permissions(&path, tightened) {
+                    if mode & 0o044 != 0 {
+                        bail!(
+                            "{}: other users can read this private key (mode {:o}) and it \
+                             cannot be made owner-only: {e} (make it yours, mode 600)",
+                            path.display(),
+                            mode & 0o777
+                        );
+                    }
                     warn!("{}: {e}", path.display());
                 }
             }
@@ -1900,35 +1929,55 @@ impl Write for Deadline<'_> {
     }
 }
 
-/// Incoming connections in their handshake, by source address.
-type Slots = Arc<Mutex<HashMap<IpAddr, usize>>>;
+/// Incoming connections in their handshake, oldest first.
+type Slots = Arc<Mutex<Vec<Arc<Handshaking>>>>;
+
+/// An incoming connection in its handshake: its source address and its
+/// socket, shut down when it is evicted (`None`: it only gives its slot up).
+struct Handshaking {
+    ip: IpAddr,
+    sock: Option<TcpStream>,
+}
 
 /// One of `MAX_HANDSHAKES` (`MAX_HANDSHAKES_PER_IP` from one address)
 /// incoming connections in their handshake; given back when dropped.
-struct Slot(Slots, IpAddr);
+struct Slot(Slots, Arc<Handshaking>);
 
 impl Slot {
-    fn take(slots: &Slots, ip: IpAddr) -> Option<Self> {
+    /// `None` while `ip` holds `MAX_HANDSHAKES_PER_IP`. All taken: the
+    /// `evictee` is shut down and its slot given to this one, so a few
+    /// addresses stalling their handshakes cannot lock paired machines out.
+    fn take(slots: &Slots, ip: IpAddr, sock: Option<TcpStream>) -> Option<Self> {
         let mut taken = lock(slots);
-        let from = taken.get(&ip).copied().unwrap_or(0);
-        if from >= MAX_HANDSHAKES_PER_IP || taken.values().sum::<usize>() >= MAX_HANDSHAKES {
+        if taken.iter().filter(|h| h.ip == ip).count() >= MAX_HANDSHAKES_PER_IP {
             return None;
         }
-        taken.insert(ip, from + 1);
-        Some(Self(slots.clone(), ip))
+        if taken.len() >= MAX_HANDSHAKES {
+            let i = evictee(&taken)?;
+            let old = taken.remove(i);
+            debug!("net: incoming {}: dropped for a newer connection", old.ip);
+            if let Some(sock) = &old.sock {
+                let _ = sock.shutdown(Shutdown::Both);
+            }
+        }
+        let held = Arc::new(Handshaking { ip, sock });
+        taken.push(held.clone());
+        Some(Self(slots.clone(), held))
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut taken = lock(&self.0);
-        if let Some(n) = taken.get_mut(&self.1) {
-            *n -= 1;
-            if *n == 0 {
-                taken.remove(&self.1);
-            }
-        }
+        lock(&self.0).retain(|h| !Arc::ptr_eq(h, &self.1));
     }
+}
+
+/// Which of `taken` (oldest first) gives its slot up: the oldest of the
+/// address holding the most.
+fn evictee(taken: &[Arc<Handshaking>]) -> Option<usize> {
+    let held = |ip| taken.iter().filter(|h| h.ip == ip).count();
+    let most = taken.iter().map(|h| held(h.ip)).max()?;
+    taken.iter().position(|h| held(h.ip) == most)
 }
 
 /// After a failed receive: timeouts just loop; anything else waits a
@@ -2701,6 +2750,54 @@ mod tests {
     }
 
     #[test]
+    fn network_off_while_confirming_unpins_the_other_side() {
+        let (a, a_paths, _) = machine("off-confirm-a");
+        let (b, b_paths, b_port) = machine("off-confirm-b");
+        let (a_id, b_id) = (turn_on(&a), turn_on(&b));
+        a.patch(&[NetOp::Pair {
+            address: format!("127.0.0.1:{b_port}"),
+            key: None,
+        }])
+        .unwrap();
+        b.patch(&[NetOp::Respond {
+            id: a_id.clone(),
+            accept: true,
+        }])
+        .unwrap();
+        wait("accepted", || accepted(&a, &b_id));
+        assert!(trusts(&b_paths, &a_id));
+        a.patch(&[NetOp::SetEnabled { on: false }]).unwrap();
+        wait("bravo unpinned alpha", || {
+            !trusts(&b_paths, &a_id) && b.state().peers.is_empty()
+        });
+        assert!(!trusts(&a_paths, &b_id));
+        done([(a, a_paths), (b, b_paths)]);
+    }
+
+    #[test]
+    fn pairing_a_denied_key_lets_its_reconnects_in() {
+        let (net, paths, _) = machine("denied-paired");
+        turn_on(&net);
+        let (s, _peer) = session("Peer");
+        let stop = lock(&net.shared.inner).live.as_ref().unwrap().stop.clone();
+        {
+            let mut inner = lock(&net.shared.inner);
+            inner.denied.insert(s.key.clone(), Instant::now());
+            register(&mut inner, &s, Stage::Confirm, &stop).unwrap();
+        }
+        assert!(matches!(net.shared.go_live(&s, true), Ok(true)));
+        let inner = lock(&net.shared.inner);
+        let own = inner.identity.as_ref().unwrap().public.clone();
+        assert_eq!(
+            admission(&inner, &own, &s.key, s.addr.ip(), false),
+            Ok(Stage::Live)
+        );
+        drop(inner);
+        net.shutdown();
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
     fn one_address_gets_one_pending_request_and_then_busy() {
         let (a, a_paths, _) = machine("busy-a");
         let (b, b_paths, b_port) = machine("busy-b");
@@ -3197,20 +3294,68 @@ mod tests {
     fn one_address_holds_at_most_two_handshake_slots() {
         let slots = Slots::default();
         let (a, b): (IpAddr, IpAddr) = ("10.0.0.2".parse().unwrap(), "10.0.0.3".parse().unwrap());
-        let held: Vec<_> = (0..2).map(|_| Slot::take(&slots, a).unwrap()).collect();
-        assert!(Slot::take(&slots, a).is_none());
-        let others: Vec<_> = (0..2).map(|_| Slot::take(&slots, b).unwrap()).collect();
+        let held: Vec<_> = (0..2)
+            .map(|_| Slot::take(&slots, a, None).unwrap())
+            .collect();
+        assert!(Slot::take(&slots, a, None).is_none());
+        let others: Vec<_> = (0..2)
+            .map(|_| Slot::take(&slots, b, None).unwrap())
+            .collect();
         drop(held);
-        assert!(Slot::take(&slots, a).is_some());
+        assert!(Slot::take(&slots, a, None).is_some());
         drop(others);
         assert!(lock(&slots).is_empty());
+    }
 
-        // And `MAX_HANDSHAKES` from all addresses together.
-        let held: Vec<_> = (0..MAX_HANDSHAKES as u8)
-            .map(|i| Slot::take(&slots, IpAddr::from([10, 0, 1, i / 2])).unwrap())
-            .collect();
-        assert!(Slot::take(&slots, "10.0.2.1".parse().unwrap()).is_none());
+    #[test]
+    fn all_handshake_slots_taken_evict_the_oldest_of_the_busiest_address() {
+        let slots = Slots::default();
+        let ip = |n: u8| IpAddr::from([10, 0, 1, n]);
+        // The oldest one, from an address of its own, can be evicted.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut dialled = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (answered, _) = listener.accept().unwrap();
+        let mut held = vec![Slot::take(&slots, ip(1), Some(answered)).unwrap()];
+        for n in [2, 2, 3, 3, 4, 5, 6] {
+            held.push(Slot::take(&slots, ip(n), None).unwrap());
+        }
+        assert_eq!(lock(&slots).len(), MAX_HANDSHAKES);
+        let ips = || lock(&slots).iter().map(|h| h.ip).collect::<Vec<_>>();
+        // A full address is still refused, and evicts nobody.
+        assert!(Slot::take(&slots, ip(2), None).is_none());
+        held.push(Slot::take(&slots, ip(7), None).unwrap());
+        assert_eq!(ips(), [1, 2, 3, 3, 4, 5, 6, 7].map(ip));
+        held.push(Slot::take(&slots, ip(8), None).unwrap());
+        assert_eq!(ips(), [1, 2, 3, 4, 5, 6, 7, 8].map(ip));
+        // One each: the oldest goes, and its connection is shut down.
+        held.push(Slot::take(&slots, ip(9), None).unwrap());
+        assert_eq!(ips(), [2, 3, 4, 5, 6, 7, 8, 9].map(ip));
+        dialled
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(dialled.read(&mut [0u8; 8]).unwrap(), 0, "closed");
+        // Evicted slots dropped late give back nobody else's.
+        drop(held.remove(0));
+        assert_eq!(lock(&slots).len(), MAX_HANDSHAKES);
         drop(held);
+        assert!(lock(&slots).is_empty());
+    }
+
+    #[test]
+    fn a_key_others_can_read_that_stays_so_is_refused() {
+        // procfs refuses every chmod, root's too.
+        let (net, paths, port) = machine("key-stuck");
+        std::os::unix::fs::symlink("/proc/self/status", identity_path(&paths)).unwrap();
+        let state = net.patch(&[NetOp::SetEnabled { on: true }]).unwrap();
+        let problem = state.problem.unwrap();
+        assert!(problem.contains("other users can read"), "{problem}");
+        assert!(state.id.is_empty());
+        assert!(
+            TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok(),
+            "not listening"
+        );
+        net.shutdown();
+        let _ = std::fs::remove_dir_all(&paths.root);
     }
 
     #[test]

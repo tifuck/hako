@@ -141,6 +141,7 @@ fn open(pid: u16, ctx: &DriverCtx) -> Opened {
         link: Some(Box::new(dev)),
         protocol: None,
         channel: None,
+        missing: Vec::new(),
         settings: SettingsMap::new(),
         chosen,
         paths: ctx.paths.clone(),
@@ -219,28 +220,37 @@ fn call(link: &mut dyn Link, cmd: &[u8], header_len: usize) -> Result<Option<Vec
 
 const COLOR_KEYS: [SettingKey; 3] = [SettingKey::ColorR, SettingKey::ColorG, SettingKey::ColorB];
 
-/// Controls for the driven channel; speed and color hide while it is off.
-fn controls(ch: Channel, settings: &SettingsMap) -> Vec<SettingMeta> {
+/// Controls for the driven channel, without the `missing` values; speed and
+/// color hide while it is off.
+fn controls(ch: Channel, missing: &[Value], settings: &SettingsMap) -> Vec<SettingMeta> {
     let off = int(settings, SettingKey::Effect) == Some(0);
-    let mut c = vec![if ch == Channel::Backlight {
-        SettingMeta::dropdown(
-            SettingKey::Effect,
-            "Effect",
-            vec![
-                SettingOption::int(0, "Steady"),
-                SettingOption::int(1, "Breathing"),
-            ],
-        )
-        .persistent()
-    } else {
-        SettingMeta::slider(SettingKey::Effect, "Effect (0 = off)", 0.0, 255.0, 1.0)
-    }];
-    c.push(SettingMeta::slider(SettingKey::Brightness, "Brightness", 0.0, 100.0, 1.0).unit("%"));
-    if ch.has(Value::Speed) {
+    let has = |v: Value| ch.has(v) && !missing.contains(&v);
+    let mut c = Vec::new();
+    if has(Value::Effect) {
+        c.push(if ch == Channel::Backlight {
+            SettingMeta::dropdown(
+                SettingKey::Effect,
+                "Effect",
+                vec![
+                    SettingOption::int(0, "Steady"),
+                    SettingOption::int(1, "Breathing"),
+                ],
+            )
+            .persistent()
+        } else {
+            SettingMeta::slider(SettingKey::Effect, "Effect (0 = off)", 0.0, 255.0, 1.0)
+        });
+    }
+    if has(Value::Brightness) {
+        c.push(
+            SettingMeta::slider(SettingKey::Brightness, "Brightness", 0.0, 100.0, 1.0).unit("%"),
+        );
+    }
+    if has(Value::Speed) {
         let max = f64::from(ch.speed_max());
         c.push(SettingMeta::slider(SettingKey::Speed, "Effect speed", 0.0, max, 1.0).hidden(off));
     }
-    if ch.has(Value::Color) {
+    if has(Value::Color) {
         for (key, label) in COLOR_KEYS.into_iter().zip(["Red", "Green", "Blue"]) {
             c.push(SettingMeta::color(key, label).hidden(off));
         }
@@ -266,6 +276,8 @@ pub struct QmkKeyboard {
     /// VIA protocol version; `None` = no VIA on the raw HID interface.
     protocol: Option<u16>,
     channel: Option<Channel>,
+    /// Values of the channel the firmware does not handle: not offered.
+    missing: Vec<Value>,
     /// What the UI shows: the device's state with the user's choices on top.
     settings: SettingsMap,
     /// What the user picked; persisted and re-applied on connect.
@@ -289,6 +301,21 @@ impl QmkKeyboard {
     fn get(&mut self, ch: Channel, v: Value) -> Result<Vec<u8>> {
         self.call(&via::get_value(ch, v), via::header_len(ch))?
             .with_context(|| format!("firmware does not report {} {v:?}", ch.label()))
+    }
+
+    /// [`Self::get`] for the state read: a value the firmware does not
+    /// handle is `None` and joins `missing`.
+    fn read(&mut self, ch: Channel, v: Value) -> Result<Option<Vec<u8>>> {
+        let d = self.call(&via::get_value(ch, v), via::header_len(ch))?;
+        if d.is_none() {
+            info!(
+                "{}: firmware does not report {} {v:?}",
+                self.name,
+                ch.label()
+            );
+            self.missing.push(v);
+        }
+        Ok(d)
     }
 
     fn put(&mut self, ch: Channel, v: Value, data: &[u8]) -> Result<()> {
@@ -375,34 +402,41 @@ impl QmkKeyboard {
     }
 
     fn read_state(&mut self, ch: Channel) -> Result<()> {
-        let b = self.get(ch, Value::Brightness)?;
+        self.missing.clear();
         let mut s = SettingsMap::new();
         let byte = |d: &[u8]| i64::from(d.first().copied().unwrap_or(0));
-        merge_setting(
-            &mut s,
-            SettingKey::Brightness,
-            SettingValue::Int(via::byte_to_pct(b.first().copied().unwrap_or(0))),
-        );
-        let effect = byte(&self.get(ch, Value::Effect)?);
-        // Backlight effect is 0/1; anything else would not be a choice.
-        let effect = if ch == Channel::Backlight {
-            effect.min(1)
-        } else {
-            effect
-        };
-        merge_setting(&mut s, SettingKey::Effect, SettingValue::Int(effect));
+        if let Some(b) = self.read(ch, Value::Brightness)? {
+            merge_setting(
+                &mut s,
+                SettingKey::Brightness,
+                SettingValue::Int(via::byte_to_pct(b.first().copied().unwrap_or(0))),
+            );
+        }
+        if let Some(effect) = self.read(ch, Value::Effect)? {
+            let effect = byte(&effect);
+            // Backlight effect is 0/1; anything else would not be a choice.
+            let effect = if ch == Channel::Backlight {
+                effect.min(1)
+            } else {
+                effect
+            };
+            merge_setting(&mut s, SettingKey::Effect, SettingValue::Int(effect));
+        }
         if ch.has(Value::Speed) {
-            let speed = byte(&self.get(ch, Value::Speed)?).min(i64::from(ch.speed_max()));
-            merge_setting(&mut s, SettingKey::Speed, SettingValue::Int(speed));
+            if let Some(speed) = self.read(ch, Value::Speed)? {
+                let speed = byte(&speed).min(i64::from(ch.speed_max()));
+                merge_setting(&mut s, SettingKey::Speed, SettingValue::Int(speed));
+            }
         }
         if ch.has(Value::Color) {
-            let hs = self.get(ch, Value::Color)?;
-            let color = via::hs_to_rgb([
-                hs.first().copied().unwrap_or(0),
-                hs.get(1).copied().unwrap_or(0),
-            ]);
-            for (k, c) in COLOR_KEYS.into_iter().zip(color) {
-                merge_setting(&mut s, k, SettingValue::Int(c.into()));
+            if let Some(hs) = self.read(ch, Value::Color)? {
+                let color = via::hs_to_rgb([
+                    hs.first().copied().unwrap_or(0),
+                    hs.get(1).copied().unwrap_or(0),
+                ]);
+                for (k, c) in COLOR_KEYS.into_iter().zip(color) {
+                    merge_setting(&mut s, k, SettingValue::Int(c.into()));
+                }
             }
         }
         merge_setting(
@@ -431,7 +465,7 @@ impl QmkKeyboard {
     /// Send the user's saved values the current controls accept; never one
     /// that writes the keyboard's memory.
     fn reapply(&mut self, ch: Channel) -> Result<()> {
-        let metas = controls(ch, &self.settings);
+        let metas = controls(ch, &self.missing, &self.settings);
         let mut pending = Vec::new();
         for meta in metas.iter().filter(|m| !m.persistent) {
             let Some(v) = get_setting(&self.chosen, meta.key) else {
@@ -534,7 +568,7 @@ impl DeviceAdapter for QmkKeyboard {
             settings: self.settings.clone(),
             controls: self
                 .channel
-                .map(|ch| controls(ch, &self.settings))
+                .map(|ch| controls(ch, &self.missing, &self.settings))
                 .unwrap_or_default(),
             last_error: self.last_error.clone(),
         }
@@ -843,8 +877,11 @@ mod tests {
                 (0x07 | 0x08, Some(chs)) if chs.contains(&b[1]) => {
                     let key = vec![b[1], b[2]];
                     if b[0] == 0x08 {
-                        let v = self.values.get(&key).cloned().unwrap_or_default();
-                        b[3..3 + v.len()].copy_from_slice(&v);
+                        // A value it does not hold is unhandled (a keyboard override).
+                        match self.values.get(&key) {
+                            Some(v) => b[3..3 + v.len()].copy_from_slice(v),
+                            None => b[0] = 0xff,
+                        }
                     } else {
                         let mut v = b[3..5].to_vec();
                         if b[2] == 2 && b[1] != 1 && v[0] > self.effect_max {
@@ -892,6 +929,7 @@ mod tests {
             link: Some(Box::new(fake)),
             protocol: None,
             channel: None,
+            missing: Vec::new(),
             settings: SettingsMap::new(),
             chosen,
             paths: ConfigPaths {
@@ -967,7 +1005,7 @@ mod tests {
             assert_defaults_validate(&kb);
             assert_volatile(&sent.lock().unwrap());
         }
-        let backlight = controls(Channel::Backlight, &SettingsMap::new());
+        let backlight = controls(Channel::Backlight, &[], &SettingsMap::new());
         assert!(backlight
             .iter()
             .all(|c| !matches!(c.key, SettingKey::Speed | SettingKey::ColorR)));
@@ -1203,10 +1241,10 @@ mod tests {
     #[test]
     fn backlight_breathing_is_persistent_and_never_reapplied() {
         // via.c backlight effect -> backlight_enable_breathing -> eeconfig_update_backlight.
-        let effect = &controls(Channel::Backlight, &SettingsMap::new())[0];
+        let effect = &controls(Channel::Backlight, &[], &SettingsMap::new())[0];
         assert_eq!(effect.key, SettingKey::Effect);
         assert!(effect.persistent);
-        assert!(!controls(Channel::RgbMatrix, &SettingsMap::new())[0].persistent);
+        assert!(!controls(Channel::RgbMatrix, &[], &SettingsMap::new())[0].persistent);
 
         let mut chosen = SettingsMap::new();
         merge_setting(&mut chosen, SettingKey::Effect, SettingValue::Int(1));
@@ -1273,6 +1311,26 @@ mod tests {
             .iter()
             .any(|c| c[..4] == [0x07, 0x03, 0x01, 128]));
         assert_eq!(int(&kb.settings, SettingKey::Brightness), Some(50));
+    }
+
+    #[test]
+    fn a_value_the_firmware_does_not_handle_is_not_offered() {
+        let mut chosen = SettingsMap::new();
+        merge_setting(&mut chosen, SettingKey::Speed, SettingValue::Int(9));
+        merge_setting(&mut chosen, SettingKey::Brightness, SettingValue::Int(50));
+        let (mut fake, sent) = Fake::new(Some(0x000c), Some(vec![3]));
+        fake.values.remove(&vec![3, 3]);
+        let mut kb = keyboard(fake, chosen);
+        kb.connect();
+        assert_eq!((kb.last_error.clone(), kb.detect_at), (None, None));
+        let snap = kb.snapshot();
+        assert!(snap.controls.iter().all(|c| c.key != SettingKey::Speed));
+        assert!(snap.controls.iter().any(|c| c.key == SettingKey::ColorR));
+        assert_defaults_validate(&kb);
+        // The rest is re-applied; the speed is never sent.
+        let sent = sent.lock().unwrap();
+        assert!(sent.iter().any(|c| c[..4] == [0x07, 0x03, 0x01, 128]));
+        assert!(sent.iter().all(|c| c[..3] != [0x07, 0x03, 0x03]));
     }
 
     #[test]

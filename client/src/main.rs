@@ -49,6 +49,9 @@ const RECONNECT_MAX: Duration = Duration::from_secs(16);
 /// Told when a change is not sent because hakod is unavailable.
 const OFFLINE_NOTICE: &str = "hakod is unavailable; the change was not applied";
 
+/// Told when the task that talks to hakod has stopped for good.
+const LINK_GONE: &str = "hako's connection to hakod stopped; restart hako";
+
 /// A meter stream closes once no frame has asked for it this long (the
 /// window is hidden and no longer drawn).
 const METER_STALE: Duration = Duration::from_secs(1);
@@ -650,9 +653,9 @@ impl eframe::App for App {
                     serde_json::Value::Null,
                     Feedback::loud("Device state reloaded", "Couldn't reload devices"),
                 ),
-                UiCommand::SetConfig(cfg) => ClientCmd::Call(
+                UiCommand::SetConfig { before, after } => ClientCmd::Call(
                     Method::SetConfig,
-                    to(serde_json::to_value(cfg)),
+                    settings_patch(&before, &after),
                     Feedback::quiet("Couldn't save settings"),
                 ),
                 UiCommand::OpenPath(p) => {
@@ -758,25 +761,31 @@ impl eframe::App for App {
                     Feedback::quiet("Couldn't control dictation"),
                 ),
             };
-            let ClientCmd::Call(method, ..) = &cmd;
+            let &ClientCmd::Call(method, ..) = &cmd;
             // Sent under the lock `go_offline` drains in, so a command never
             // waits in the queue for the next connection.
             let mut s = self.state.lock().unwrap();
             if s.error.is_some() {
-                if !read_only(*method) {
+                if !read_only(method) {
                     s.notices.push((Tone::Warn, OFFLINE_NOTICE.into()));
                 }
                 continue;
             }
-            if s.mixer_locked(*method) {
+            if s.mixer_locked(method) {
                 s.notices.push((
                     Tone::Warn,
                     "A profile is being applied; the mixer change was not sent".into(),
                 ));
                 continue;
             }
-            s.start(*method);
-            let _ = self.cmd_tx.send(cmd);
+            s.start(method);
+            if self.cmd_tx.send(cmd).is_err() {
+                // The connection task is gone (it panicked): nothing would
+                // ever answer, so stay offline instead of looking busy.
+                s.finish(method);
+                s.error = Some(LINK_GONE.into());
+                s.notices.push((Tone::Error, LINK_GONE.into()));
+            }
         }
         ctx.request_repaint_after(Duration::from_millis(250));
     }
@@ -836,7 +845,13 @@ impl App {
             // Held through the restart, so a window closed meanwhile stays closed.
             let mut s = state.lock().unwrap();
             let msg = match res {
-                Ok(_) if s.closed => return,
+                Ok(warn) if s.closed => {
+                    // No window shows it any more; the terminal or journal may.
+                    if let Some(w) = warn {
+                        eprintln!("hako: {w}");
+                    }
+                    return;
+                }
                 Ok(warn) => {
                     let err = update::restart(&bin, warn.clone());
                     let msg = format!("Updated, but couldn't restart ({err}). Reopen hako.");
@@ -889,6 +904,8 @@ fn fetch_update(repo: &str, state: &Mutex<ClientState>, loud: bool) -> anyhow::R
     let res = (|| {
         let Some(rel) = update::check(repo)? else {
             update::discard_stale();
+            // An offer still standing is stale too (e.g. apt updated hako).
+            state.lock().unwrap().update = None;
             return Ok(false);
         };
         let have = state
@@ -973,6 +990,22 @@ fn retry_after(failures: u32) -> Duration {
         .min(UPDATE_EVERY)
 }
 
+/// `SetConfig` params with only the fields `after` changes from `before`:
+/// hakod lays them over its saved settings, so a field another window
+/// changed meanwhile keeps that window's value.
+fn settings_patch(before: &AppSettings, after: &AppSettings) -> serde_json::Value {
+    let fields = |s: &AppSettings| match serde_json::to_value(s) {
+        Ok(serde_json::Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    let old = fields(before);
+    let changed: serde_json::Map<_, _> = fields(after)
+        .into_iter()
+        .filter(|(k, v)| old.get(k) != Some(v))
+        .collect();
+    changed.into()
+}
+
 /// Writes to onboard memory are announced; ordinary changes speak for themselves.
 fn set_feedback(
     hub: Option<&HubState>,
@@ -1007,10 +1040,10 @@ fn set_feedback(
 }
 
 /// Serve one daemon connection: the UI's commands, and a slow poll that keeps
-/// health, audio, profile, mixer and network state fresh between events (and
-/// covers events missed while the event stream was down). Returns `Ok` when
-/// the UI is gone, else why the connection was lost. `answered` is set once
-/// hakod answered on it.
+/// health, settings, audio, profile, mixer and network state fresh between
+/// events (and covers events missed while the event stream was down).
+/// Returns `Ok` when the UI is gone, else why the connection was lost.
+/// `answered` is set once hakod answered on it.
 async fn session(
     stream: &mut UnixStream,
     socket: &std::path::Path,
@@ -1039,10 +1072,9 @@ async fn session(
             _ = tokio::time::sleep(Duration::from_secs(2)) => {
                 let polled = async {
                     refresh(stream, state).await?;
-                    let unknown = state.lock().unwrap().settings.is_none();
-                    if unknown {
-                        fetch_config(stream, state).await?;
-                    }
+                    // Another window may have changed them, and update
+                    // checks follow them.
+                    fetch_config(stream, state).await?;
                     fetch_mixer(stream, state).await?;
                     fetch_net(stream, state).await?;
                     fetch_hotkeys(stream, state).await?;
@@ -1724,6 +1756,20 @@ mod tests {
         );
         let other = IpcResponse::err(serde_json::json!(1), "io", "disk full");
         assert_eq!(voice_result(other).unwrap_err(), "disk full");
+    }
+
+    #[test]
+    fn settings_edits_send_only_the_fields_they_change() {
+        let before = AppSettings::default();
+        let after = AppSettings {
+            theme: "light".into(),
+            check_updates: false,
+            ..before.clone()
+        };
+        assert_eq!(
+            settings_patch(&before, &after),
+            serde_json::json!({ "theme": "light", "check_updates": false })
+        );
     }
 
     #[test]

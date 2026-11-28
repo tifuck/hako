@@ -28,7 +28,7 @@
 
 use super::{hid, Backend};
 use crate::hid::{HidDeviceInfo, HidrawDevice};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use hako_core::device::BatteryState;
 use std::time::{Duration, Instant};
 
@@ -368,11 +368,14 @@ pub fn wire(frame: &[u8], lead_zero: bool, headset: bool, wire_len: usize) -> Ve
     buf
 }
 
-/// Property 0x10 (1 charging, 2 discharging, 3 full) + level in tenths.
+/// Property 0x10 (1 charging, 2 discharging, 3 full) + level in tenths; a
+/// level of 0 or above 1000 is not one (receivers answer junk, HeadsetControl).
 pub fn battery(level: u32, status: Option<u32>, label: &str) -> BatteryState {
     BatteryState {
         label: label.into(),
-        percent: Some((level / 10).min(100) as u8),
+        percent: (1..=1000)
+            .contains(&level)
+            .then(|| (level / 10).min(100) as u8),
         charging: status == Some(1),
         present: true,
     }
@@ -571,8 +574,12 @@ impl Backend for Bragi {
                     Ok(format) => self.format = Some(format),
                     Err(e) => {
                         // Without a lighting handle the firmware keeps the LEDs.
-                        let _ = self.link.set(self.addr, PROP_MODE, MODE_HARDWARE);
-                        return Err(e);
+                        return Err(match self.link.set(self.addr, PROP_MODE, MODE_HARDWARE) {
+                            Ok(()) => e,
+                            Err(re) => {
+                                anyhow!("{e:#}; handing back hardware mode also failed ({re:#})")
+                            }
+                        });
                     }
                 }
             }
@@ -1017,6 +1024,9 @@ mod tests {
         let b = battery(630, Some(2), "Battery");
         assert_eq!((b.percent, b.charging), (Some(63), false));
         assert!(battery(1000, Some(1), "Battery").charging);
+        assert_eq!(battery(0, None, "Battery").percent, None);
+        assert_eq!(battery(1001, None, "Battery").percent, None);
+        assert_eq!(battery(5, None, "Battery").percent, Some(0));
     }
 
     /// Read-only: mode + battery of the first Bragi device found.

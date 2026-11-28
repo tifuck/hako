@@ -37,6 +37,11 @@ pub const VOICE_KEYBOARD_NAME: &str = "hako voice keyboard";
 
 /// How often logind's `LockedHint` is read while hotkeys listen.
 const LOCK_POLL: Duration = Duration::from_millis(1500);
+/// How soon the lock watch notices hotkeys started listening.
+const LISTEN_CHECK: Duration = Duration::from_millis(250);
+/// `LockedHint` reads in a row that may fail before every binding says so.
+const LOCK_UNKNOWN_AFTER: u32 = 3;
+const LOCK_UNKNOWN: &str = "Cannot tell whether the screen is locked (loginctl does not answer): hotkeys may fire on a locked screen.";
 /// Desktop shortcuts are read again at most this often.
 const DESKTOP_TTL: Duration = Duration::from_secs(30);
 
@@ -84,6 +89,8 @@ struct Inner {
     devices: Vec<RemapDevice>,
     /// A remap capture / record session runs: nothing fires.
     remap_capture: bool,
+    /// logind's lock state could not be read lately ([`LockWatch::unknown`]).
+    lock_unknown: bool,
     /// The state last pushed as `HotkeysUpdated`.
     published: Option<HotkeysState>,
 }
@@ -172,6 +179,7 @@ impl HotkeyService {
                     inputs: Vec::new(),
                     devices: Vec::new(),
                     remap_capture: false,
+                    lock_unknown: false,
                     published: None,
                 }),
                 fired,
@@ -464,7 +472,13 @@ fn state_of(g: &Inner, desktop: &[Shortcut]) -> HotkeysState {
     HotkeysState {
         file: g.file.clone(),
         status: (g.file.bindings.iter())
-            .map(|b| status(b, g.matcher.active(), &g.inputs, &g.devices, desktop))
+            .map(|b| {
+                let mut s = status(b, g.matcher.active(), &g.inputs, &g.devices, desktop);
+                if g.lock_unknown {
+                    s.problems.push(LOCK_UNKNOWN.into());
+                }
+                s
+            })
             .collect(),
         inputs: (g.inputs.iter())
             .map(|i| InputDeviceInfo {
@@ -566,19 +580,67 @@ fn status(
     }
 }
 
+/// What the lock watch knows of logind's `LockedHint`.
+#[derive(Debug, Default)]
+struct LockWatch {
+    /// logind's last answer; None until it answered once.
+    known: Option<bool>,
+    /// Reads in a row that failed.
+    failures: u32,
+}
+
+impl LockWatch {
+    /// One read (None: failed); whether hotkeys must treat the session as
+    /// locked. A failed read keeps the last answer; without one (no logind)
+    /// the session counts as unlocked, so hotkeys work without logind.
+    fn read(&mut self, hint: Option<bool>) -> bool {
+        match hint {
+            Some(locked) => {
+                self.known = Some(locked);
+                self.failures = 0;
+            }
+            None => self.failures = self.failures.saturating_add(1),
+        }
+        self.known.unwrap_or(false)
+    }
+
+    /// logind answered once, then reads kept failing: the lock state is a
+    /// guess (without logind at all nothing is reported, as before).
+    fn unknown(&self) -> bool {
+        self.known.is_some() && self.failures >= LOCK_UNKNOWN_AFTER
+    }
+}
+
 /// Keep the matcher's `locked` in step with logind's `LockedHint` while
 /// hotkeys listen (evdev ignores lock screens; we must not).
 fn watch_lock(shared: Weak<Hotkeys>) {
     let mut session = None;
+    let mut watch = LockWatch::default();
+    // When to read again; None while hotkeys do not listen.
+    let mut next_read: Option<Instant> = None;
     loop {
         // ponytail: a poll; logind's PropertiesChanged would need a D-Bus client.
-        std::thread::sleep(LOCK_POLL);
+        std::thread::sleep(LISTEN_CHECK);
         let Some(hk) = shared.upgrade() else { return };
         if !hk.want_listen() {
+            if next_read.take().is_some() {
+                // Stale once listening resumes: nothing fires until read again.
+                lock(&hk.inner).matcher.set_locked(true);
+            }
             continue;
         }
-        let locked = session_locked(&mut session).unwrap_or(false);
-        lock(&hk.inner).matcher.set_locked(locked);
+        let now = Instant::now();
+        if next_read.is_some_and(|t| now < t) {
+            continue;
+        }
+        next_read = Some(now + LOCK_POLL);
+        let locked = watch.read(session_locked(&mut session));
+        let mut g = lock(&hk.inner);
+        g.matcher.set_locked(locked);
+        if g.lock_unknown != watch.unknown() {
+            g.lock_unknown = watch.unknown();
+            hk.publish(&mut g);
+        }
     }
 }
 
@@ -772,6 +834,34 @@ mod tests {
             "version = ["
         );
         let _ = std::fs::remove_dir_all(paths.root);
+    }
+
+    #[test]
+    fn lock_reads_that_fail_keep_the_last_answer() {
+        // No logind: unlocked (hotkeys work), nothing reported.
+        let mut w = LockWatch::default();
+        for _ in 0..=LOCK_UNKNOWN_AFTER {
+            assert!(!w.read(None));
+        }
+        assert!(!w.unknown());
+        // Locked, then logind stops answering: still locked.
+        assert!(w.read(Some(true)));
+        assert!(!w.unknown());
+        for _ in 0..LOCK_UNKNOWN_AFTER {
+            assert!(w.read(None));
+        }
+        assert!(w.unknown());
+        assert!(!w.read(Some(false)));
+        assert!(!w.unknown() && !w.read(None));
+
+        let svc = HotkeyService::with_bindings(vec![HotkeyBinding::new(
+            "dictate",
+            HotkeyAction::VoiceTranscribe,
+            &[KEY_LEFTCTRL, KEY_SPACE],
+        )]);
+        lock(&svc.shared.inner).lock_unknown = true;
+        let state = svc.state();
+        assert!(state.status[0].problems.iter().any(|p| p == LOCK_UNKNOWN));
     }
 
     #[test]

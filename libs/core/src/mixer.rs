@@ -31,6 +31,9 @@ pub const TRIM_MAX_DB: f32 = 24.0;
 pub const MAX_LABEL: usize = 32;
 /// Longest remembered device description (characters).
 pub const MAX_DESCRIPTION: usize = 255;
+/// Largest file as JSON: `GetMixer` / `PatchMixer` send it in one IPC
+/// frame, with the status beside it.
+pub const MAX_FILE_JSON: usize = crate::MAX_FRAME_BYTES / 2;
 
 /// Serialises every read-modify-write of `mixer.toml` in this process.
 static MIXER_LOCK: Mutex<()> = Mutex::new(());
@@ -426,7 +429,15 @@ impl MixerFile {
                 .validate()
                 .map_err(|e| format!("scene {:?}: {e}", s.name))?;
         }
-        self.live.validate()
+        self.live.validate()?;
+        // Parts within their own limits can still add up past a frame.
+        let size = serde_json::to_vec(self).map_or(usize::MAX, |json| json.len());
+        if size > MAX_FILE_JSON {
+            return Err(format!(
+                "the mixer layout is too large ({size} bytes, at most {MAX_FILE_JSON})"
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1635,5 +1646,50 @@ mod tests {
             matches!(&old.live.outputs[0].kind, OutputKind::Hardware { description, .. }
             if description.is_empty())
         );
+    }
+
+    #[test]
+    fn a_file_too_large_for_an_ipc_frame_is_refused() {
+        // Every part within its own limits: inputs and sources at their caps,
+        // with the longest names.
+        let source = Source {
+            node: "n".repeat(255),
+            description: "Ü".repeat(MAX_DESCRIPTION),
+            trim_db: 0.0,
+            mute: false,
+            alsa_input: None,
+            capture_percent: None,
+        };
+        let inputs = (0..MAX_INPUTS)
+            .map(|n| Input {
+                kind: InputKind::Hardware {
+                    sources: vec![source.clone(); MAX_SOURCES],
+                },
+                ..hw(&format!("in{n}"), &[], &[])
+            })
+            .collect();
+        let mut m = MixerFile {
+            live: Scene {
+                inputs,
+                outputs: Vec::new(),
+            },
+            ..MixerFile::default()
+        };
+        m.validate().unwrap();
+        // Saving scenes stops at the size, before the scene cap.
+        while m
+            .apply(&MixerOp::SaveScene {
+                name: format!("s{}", m.scenes.len()),
+            })
+            .is_ok()
+        {}
+        assert!(m.scenes.len() < MAX_SCENES, "{}", m.scenes.len());
+        assert!(serde_json::to_vec(&m).unwrap().len() <= MAX_FILE_JSON);
+        m.scenes.push(NamedScene {
+            name: "over".into(),
+            scene: m.live.clone(),
+        });
+        let e = m.validate().unwrap_err();
+        assert!(e.contains("too large"), "{e}");
     }
 }

@@ -601,6 +601,13 @@ impl MouseEffectKind {
             _ => Self::Static,
         }
     }
+    /// The setting value naming this effect (`ALL`).
+    pub fn as_str(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(k, _, _)| *k == self)
+            .map_or("static", |&(_, v, _)| v)
+    }
     /// The 0x8070/0x8071 effect id this maps to (used to find the slot index).
     pub fn effect_id(self) -> u16 {
         match self {

@@ -51,8 +51,13 @@ pub enum UiCommand {
     DeleteProfile(String),
     ResetAudio,
     Refresh,
-    /// Persist edited app settings (daemon writes config.toml).
-    SetConfig(AppSettings),
+    /// Persist edited app settings (daemon writes config.toml). Only the
+    /// fields `after` changes from `before` are sent, so a change another
+    /// window made meanwhile is kept.
+    SetConfig {
+        before: AppSettings,
+        after: AppSettings,
+    },
     /// Ask the client to open a path in the file manager.
     OpenPath(String),
     StartCapture {
@@ -113,7 +118,8 @@ pub struct HakoAppUi {
     pub toasts: Vec<widgets::Toast>,
     /// Latest app settings from the daemon (also the edit draft).
     pub settings: Option<AppSettings>,
-    /// Why hakod gave no settings, shown on the settings page while there are none.
+    /// Why hakod gave no settings last time, shown on the settings page (over
+    /// the last settings it gave, if any).
     pub settings_error: Option<String>,
     /// Settings view active instead of a device page.
     pub show_settings: bool,
@@ -836,8 +842,13 @@ impl HakoAppUi {
 
     fn settings_page(&mut self, ui: &mut egui::Ui, out: &mut Vec<UiCommand>) {
         ui.label(egui::RichText::new("Settings").heading().color(pal().text));
-        if let (None, Some(e)) = (&self.settings, &self.settings_error) {
-            ui.colored_label(pal().warn, format!("Settings unavailable: {e}"));
+        if let Some(e) = &self.settings_error {
+            let why = if self.settings.is_some() {
+                "Couldn't reload settings; these may be out of date"
+            } else {
+                "Settings unavailable"
+            };
+            ui.colored_label(pal().warn, format!("{why}: {e}"));
         }
         ui.add_space(theme::SPACE_LG);
 
@@ -964,7 +975,10 @@ impl HakoAppUi {
         );
         if have && draft != before {
             self.settings = Some(draft.clone());
-            out.push(UiCommand::SetConfig(draft));
+            out.push(UiCommand::SetConfig {
+                before,
+                after: draft,
+            });
         }
 
         widgets::section(

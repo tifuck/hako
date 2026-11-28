@@ -58,14 +58,30 @@ pub fn rejected(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Rejected>().is_some()
 }
 
-/// A program that ran and exited non-zero (its stderr), unlike one that
-/// could not be started or fed.
+/// A program that ran and exited non-zero (shown as its stderr), unlike one
+/// that could not be started or fed.
 #[derive(Debug)]
-struct Failed(String);
+struct Failed {
+    /// Exit code; `None` = killed by a signal.
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Failed {
+    fn new(out: &std::process::Output) -> Self {
+        let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+        Self {
+            code: out.status.code(),
+            stdout: text(&out.stdout),
+            stderr: text(&out.stderr),
+        }
+    }
+}
 
 impl std::fmt::Display for Failed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.stderr)
     }
 }
 
@@ -481,19 +497,32 @@ fn curl(max: u64) -> Command {
     c
 }
 
-/// `curl args`'s body, at most `max` bytes of it; a failed attempt is tried
-/// again twice, each time from scratch.
+/// curl exit codes a later attempt may not hit: could not resolve or
+/// connect, transfer cut short, timeout, TLS handshake, empty reply,
+/// receive error.
+const CURL_TRANSIENT: [i32; 7] = [6, 7, 18, 28, 35, 52, 56];
+
+/// `curl args`'s body, at most `max` bytes of it; an attempt that failed in
+/// transit is tried again twice, each time from scratch.
 fn fetch(args: &[&str], max: u64) -> Result<Vec<u8>> {
     let mut tries = 0;
     loop {
         match read_capped(curl(max).args(args), max) {
-            Err(_) if tries < 2 => {
+            Err(e) if tries < 2 && transient(&e) => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_secs(tries));
             }
             res => return res,
         }
     }
+}
+
+/// curl failed in transit ([`CURL_TRANSIENT`]); an HTTP error, the size cap
+/// or a missing curl would fail the same way again.
+fn transient(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Failed>()
+        .and_then(|f| f.code)
+        .is_some_and(|c| CURL_TRANSIENT.contains(&c))
 }
 
 /// Run to completion; stdout on success, stderr as the error.
@@ -526,7 +555,7 @@ fn copy_capped(cmd: &mut Command, max: u64, sink: &mut impl std::io::Write) -> R
     }
     let out = child.wait_with_output()?;
     if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        bail!(Failed::new(&out));
     }
     Ok(())
 }
@@ -549,7 +578,7 @@ fn run_input(cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>> {
     });
     let out = out?;
     if !out.status.success() {
-        bail!(Failed(String::from_utf8_lossy(&out.stderr).trim().into()));
+        bail!(Failed::new(&out));
     }
     // A child that exits early must not pass as having read all of `input`.
     wrote
@@ -564,8 +593,9 @@ fn run_input(cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>> {
 /// writing and checking it. bash only passes its arguments on (no PATH, no
 /// environment for `BASH_ENV` or exported functions).
 ///
-/// Only a signature that does not verify is [`Rejected`]; a missing program
-/// or one that could not be run is an ordinary error.
+/// Only a signature that does not verify is [`Rejected`]; a missing program,
+/// one that could not be run or a check that could not read its input is an
+/// ordinary error. Both fail the download.
 fn verify_signature(key: &str, data: &[u8], sig: &[u8]) -> Result<()> {
     for (tool, package) in [
         ("/usr/bin/bash", "bash"),
@@ -595,10 +625,28 @@ fn verify_signature(key: &str, data: &[u8], sig: &[u8]) -> Result<()> {
         data,
     )
     .map_err(|e| match e.downcast::<Failed>() {
-        Ok(f) => Rejected(format!("release signature check failed: {f}")).into(),
+        Ok(f) if signature_refused(&f) => {
+            Rejected(format!("release signature check failed: {f}")).into()
+        }
+        Ok(f) => anyhow::Error::new(f).context("cannot check the release signature"),
         Err(e) => e.context("cannot check the release signature"),
     })?;
     Ok(())
+}
+
+/// `ssh-keygen -Y verify` checked the signature and refused it: it exits 255
+/// and says so on stdout. It says the same after failing to read the
+/// signature or signers pipe (e.g. no `/dev/fd`), which is a local fault;
+/// bash failing or an ssh-keygen without `-Y verify` exits otherwise.
+fn signature_refused(f: &Failed) -> bool {
+    f.code == Some(255)
+        && f.stdout.contains("Could not verify signature")
+        && ![
+            "Couldn't read signature file",
+            "Unable to open allowed keys file",
+        ]
+        .iter()
+        .any(|local| f.stderr.contains(local))
 }
 
 /// SHA-256 of `data` (lowercase hex). `sha256sum` reads it over stdin, so
@@ -820,7 +868,18 @@ mod tests {
             sums_url: format!("file://{}", ok.join("SHA256SUMS").display()),
             sig_url: format!("file://{}", ok.join("SHA256SUMS.sig").display()),
         };
-        let again = download_to(&dir, &public(&good), &rel).unwrap();
+        // A child another test forked while the first download held the lock
+        // keeps it until it execs.
+        let again = (0..100)
+            .find_map(|_| match download_to(&dir, &public(&good), &rel) {
+                Err(e) if e.to_string().contains("another hako window") => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    None
+                }
+                res => Some(res),
+            })
+            .expect("the lock came free")
+            .unwrap();
         assert_eq!(again.file, dir.join(name));
         assert_eq!(std::fs::read(&again.file).unwrap(), b"build");
 
@@ -852,6 +911,42 @@ mod tests {
         let e = run(&mut Command::new("/nonexistent/hako-test")).unwrap_err();
         assert!(!e.is::<Failed>(), "{e:#}");
         assert!(run(&mut Command::new("false")).unwrap_err().is::<Failed>());
+    }
+
+    #[test]
+    fn a_signature_check_that_could_not_read_its_input_rejects_nothing() {
+        let dir = std::env::temp_dir().join(format!("hako-sigio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = keygen(&dir, "good");
+        let sums = b"abc  hako.deb\n";
+        let (signers, sig, missing) = (dir.join("signers"), dir.join("sig"), dir.join("none"));
+        std::fs::write(&signers, format!("{SIG_NAMESPACE} {}\n", public(&key))).unwrap();
+        std::fs::write(&sig, sign(&key, SIG_NAMESPACE, sums)).unwrap();
+        let verify = |signers: &Path, sig: &Path, data: &[u8]| {
+            run_input(
+                Command::new("ssh-keygen")
+                    .args(["-Y", "verify", "-I", SIG_NAMESPACE, "-n", SIG_NAMESPACE])
+                    .arg("-f")
+                    .arg(signers)
+                    .arg("-s")
+                    .arg(sig),
+                data,
+            )
+        };
+        let refused =
+            |res: Result<Vec<u8>>| signature_refused(&res.unwrap_err().downcast().unwrap());
+        assert!(verify(&signers, &sig, sums).is_ok());
+        assert!(refused(verify(&signers, &sig, b"abd  hako.deb\n")));
+        // Pipes it cannot open (as without `/dev/fd`) say nothing about the release.
+        assert!(!refused(verify(&missing, &sig, sums)));
+        assert!(!refused(verify(&signers, &missing, sums)));
+        // An ssh-keygen without `-Y verify` (OpenSSH < 8.1) prints its usage.
+        assert!(!refused(run_input(
+            Command::new("ssh-keygen").args(["-Y", "nonsense"]),
+            sums
+        )));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -915,6 +1010,21 @@ mod tests {
             .any(|a| a == ["--max-filesize", "5"]));
         // A retry would append to the body a failed attempt left in the pipe.
         assert!(!curl(5).get_args().any(|a| a == "--retry"));
+    }
+
+    #[test]
+    fn only_fetches_that_failed_in_transit_are_tried_again() {
+        let exit = |code: &str| {
+            read_capped(Command::new("sh").args(["-c", &format!("exit {code}")]), 16).unwrap_err()
+        };
+        assert!(transient(&exit("28")) && transient(&exit("56")));
+        // An HTTP error (`-f`) or curl's size cap comes back the same.
+        assert!(!transient(&exit("22")) && !transient(&exit("63")));
+        assert!(!transient(
+            &read_capped(&mut Command::new("yes"), 16).unwrap_err()
+        ));
+        let no_curl = read_capped(&mut Command::new("/nonexistent/curl"), 16).unwrap_err();
+        assert!(!transient(&no_curl));
     }
 
     #[test]

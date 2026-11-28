@@ -85,6 +85,12 @@ fn spawn_path(bin: &Path, sink: WorkerSink) -> Result<Box<dyn Worker>, String> {
         }
     };
     let (tx, rx) = mpsc::channel::<ToWorker>();
+    // Dropped on an error below: the child is killed and reaped.
+    let mut worker = ChildWorker {
+        child: Some(child),
+        tx: Some(tx),
+        writer: None,
+    };
     let writer = std::thread::Builder::new()
         .name("hako-stt-in".into())
         .spawn(move || {
@@ -101,6 +107,7 @@ fn spawn_path(bin: &Path, sink: WorkerSink) -> Result<Box<dyn Worker>, String> {
             }
         })
         .map_err(|e| format!("cannot start the engine writer: {e}"))?;
+    worker.writer = Some(writer);
     std::thread::Builder::new()
         .name("hako-stt-out".into())
         .spawn(move || {
@@ -119,15 +126,11 @@ fn spawn_path(bin: &Path, sink: WorkerSink) -> Result<Box<dyn Worker>, String> {
             sink(None);
         })
         .map_err(|e| format!("cannot start the engine reader: {e}"))?;
-    Ok(Box::new(ChildWorker {
-        child,
-        tx: Some(tx),
-        writer: Some(writer),
-    }))
+    Ok(Box::new(worker))
 }
 
 struct ChildWorker {
-    child: Child,
+    child: Option<Child>,
     tx: Option<mpsc::Sender<ToWorker>>,
     writer: Option<JoinHandle<()>>,
 }
@@ -143,11 +146,24 @@ impl Worker for ChildWorker {
 impl Drop for ChildWorker {
     fn drop(&mut self) {
         self.tx = None;
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        // Its write fails once the process is gone.
-        if let Some(w) = self.writer.take() {
-            let _ = w.join();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let _ = child.kill();
+        let writer = self.writer.take();
+        // Reaped on a thread of its own: a child stuck in the kernel (D
+        // state) never holds up the service.
+        let reap = std::thread::Builder::new()
+            .name("hako-stt-reap".into())
+            .spawn(move || {
+                let _ = child.wait();
+                // Its write fails once the process is gone.
+                if let Some(w) = writer {
+                    let _ = w.join();
+                }
+            });
+        if let Err(e) = reap {
+            warn!("hako-stt: cannot reap the killed worker: {e}");
         }
     }
 }

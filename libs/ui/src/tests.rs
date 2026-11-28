@@ -615,7 +615,9 @@ fn settings_page_renders_with_and_without_settings() {
     let _ = ctx.run(input(), |ctx| app.ui(ctx, &mut out));
     app.settings = Some(AppSettings::default());
     let _ = ctx.run(input(), |ctx| app.ui(ctx, &mut out));
-    assert!(out.iter().all(|c| !matches!(c, UiCommand::SetConfig(_))));
+    assert!(out
+        .iter()
+        .all(|c| !matches!(c, UiCommand::SetConfig { .. })));
 }
 
 #[test]
@@ -632,6 +634,23 @@ fn settings_page_says_why_there_are_no_settings() {
     h.state_mut().0.settings = Some(AppSettings::default());
     h.run_steps(4);
     assert!(!shown(&h, why));
+}
+
+#[test]
+fn settings_page_flags_settings_it_could_not_reload() {
+    let mut h = drive(HakoAppUi {
+        state: Some(sample_state()),
+        daemon_error: None,
+        show_settings: true,
+        settings: Some(AppSettings::default()),
+        settings_error: Some("parse config.toml: boom".into()),
+        ..Default::default()
+    });
+    let stale = "Couldn't reload settings; these may be out of date: parse config.toml: boom";
+    assert!(shown(&h, stale));
+    h.state_mut().0.settings_error = None;
+    h.run_steps(4);
+    assert!(!shown(&h, stale));
 }
 
 #[test]

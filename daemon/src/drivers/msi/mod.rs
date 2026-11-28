@@ -388,7 +388,7 @@ impl Lighting {
         }
     }
 
-    /// Write the look in `settings`, then read the style back.
+    /// Write the look in `settings`, then read it back.
     fn apply(&mut self) -> Result<()> {
         let e = effect_of(self.proto, &self.settings);
         let bright = get_setting(&self.settings, SettingKey::Brightness)
@@ -445,6 +445,23 @@ impl Lighting {
                     "the mouse reports style {style:#04x} instead of {:#04x}",
                     e.style
                 );
+                if e.style != 0 {
+                    let r = self.gm11_xfer(&gm11::read_params(style))?;
+                    let (b, s, colour) = gm11::parse_params(&r);
+                    ensure!(
+                        b == bright,
+                        "the mouse reports brightness {b} instead of {bright}"
+                    );
+                    ensure!(
+                        !e.speed || s == speed,
+                        "the mouse reports speed {s} instead of {speed}"
+                    );
+                    ensure!(
+                        !e.color || colour == gm11::CUSTOM,
+                        "the mouse reports colour {colour} instead of {}",
+                        gm11::CUSTOM
+                    );
+                }
             }
         }
         Ok(())
@@ -648,5 +665,77 @@ mod tests {
         });
         let e = a.gk30_read().unwrap_err();
         assert!(e.to_string().contains("short reply"), "{e}");
+    }
+
+    /// GM11 double: `05` writes are stored (style, brightness capped at
+    /// `max_brightness`, param); `8d` and `85` read them back.
+    struct FakeGm11 {
+        /// Style, brightness, param; then the last command.
+        state: std::sync::Mutex<([u8; 3], gm11::Cmd)>,
+        max_brightness: u8,
+    }
+
+    impl Link for FakeGm11 {
+        fn set_feature(&self, buf: &mut [u8]) -> Result<()> {
+            let mut s = self.state.lock().unwrap();
+            match buf[1..5] {
+                [0x05, style, 0x00, b] => {
+                    s.0[..2].copy_from_slice(&[style, b.min(self.max_brightness)])
+                }
+                [0x05, style, 0x08, param] => (s.0[0], s.0[2]) = (style, param),
+                _ => {}
+            }
+            s.1.copy_from_slice(buf);
+            Ok(())
+        }
+        fn get_feature_len(&self, buf: &mut [u8]) -> Result<usize> {
+            let s = self.state.lock().unwrap();
+            buf.fill(0);
+            match s.1[1] {
+                0x8d => buf[2] = s.0[0],
+                0x85 => buf[3..5].copy_from_slice(&s.0[1..]),
+                _ => {}
+            }
+            Ok(buf.len())
+        }
+        fn write(&mut self, _report: &[u8]) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_gm11_write_is_read_back_beyond_its_style() {
+        let mut a = Lighting {
+            name: "t",
+            kind: DeviceKind::Mouse,
+            proto: Proto::Gm11,
+            id: DeviceId {
+                vendor_id: VID,
+                product_id: 0x0d11,
+                instance: "t".into(),
+            },
+            dev: Some(Box::new(FakeGm11 {
+                state: ([2, 100, gm11::CUSTOM], [0; 9]).into(),
+                max_brightness: 100,
+            })),
+            settings: SettingsMap::new(),
+            last_error: None,
+        };
+        defaults(Proto::Gm11, &mut a.settings);
+        a.read_state().unwrap();
+        // The style takes, the brightness does not: an error, and the
+        // mouse's brightness is shown.
+        let e = a
+            .set(SettingKey::Brightness, SettingValue::Int(200))
+            .unwrap_err();
+        assert!(e.to_string().contains("brightness 100"), "{e}");
+        assert_eq!(
+            get_setting(&a.settings, SettingKey::Brightness),
+            Some(&SettingValue::Int(100))
+        );
+        a.set(SettingKey::Brightness, SettingValue::Int(50))
+            .unwrap();
+        let breathing = SettingValue::Text("breathing".into());
+        a.set(SettingKey::Effect, breathing).unwrap();
     }
 }

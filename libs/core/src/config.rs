@@ -272,6 +272,47 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Remove the temp files [`write_atomic`] left in the config dirs when its
+/// process died mid-write (`*.toml.<pid>.<seq>.tmp` of a pid that no longer
+/// runs); a running process's are never touched. Returns how many went.
+pub fn remove_stale_temp_files(paths: &ConfigPaths) -> usize {
+    // Without /proc no pid can be told dead.
+    if !Path::new("/proc/self").exists() {
+        return 0;
+    }
+    let dirs = [
+        &paths.root,
+        &paths.devices_dir,
+        &paths.profiles_dir,
+        &paths.remaps_dir,
+    ];
+    let mut removed = 0;
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for path in entries.flatten().map(|e| e.path()) {
+            let stale = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(temp_owner)
+                .is_some_and(|pid| !Path::new("/proc").join(pid.to_string()).exists());
+            if stale && fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// The pid in the name of a [`write_atomic`] temp file.
+fn temp_owner(name: &str) -> Option<u32> {
+    let mut parts = name.strip_suffix(".tmp")?.rsplitn(4, '.');
+    parts.next()?.parse::<u64>().ok()?;
+    let pid = parts.next()?.parse().ok()?;
+    (parts.next()? == "toml" && parts.next().is_some()).then_some(pid)
+}
+
 pub fn device_config_path(paths: &ConfigPaths, vid: u16, pid: u16) -> PathBuf {
     paths.devices_dir.join(format!("{vid:04x}_{pid:04x}.toml"))
 }
@@ -655,6 +696,35 @@ mod tests {
         }
         write_atomic(&path, "version = 1\n").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "version = 1\n");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn temp_files_of_processes_gone_are_removed() {
+        let root = std::env::temp_dir().join(format!("hako-cfg-sweep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = ConfigPaths {
+            config_toml: root.join("config.toml"),
+            devices_dir: root.join("devices"),
+            profiles_dir: root.join("profiles"),
+            remaps_dir: root.join("remaps"),
+            root: root.clone(),
+        };
+        paths.ensure().unwrap();
+        // Above the kernel's PID_MAX_LIMIT: no process has it.
+        let dead = paths
+            .devices_dir
+            .join(format!("1532_026b.toml.{}.0.tmp", u32::MAX));
+        let live = paths
+            .profiles_dir
+            .join(format!("p.toml.{}.7.tmp", std::process::id()));
+        let other = paths.root.join("notes.tmp");
+        for f in [&dead, &live, &other] {
+            fs::write(f, "x").unwrap();
+        }
+        assert_eq!(remove_stale_temp_files(&paths), 1);
+        assert!(!dead.exists(), "a dead process's temp file stayed");
+        assert!(live.exists() && other.exists());
         let _ = fs::remove_dir_all(root);
     }
 

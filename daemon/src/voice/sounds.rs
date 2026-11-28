@@ -2,15 +2,19 @@
 //! with `pw-play`. Also the default sink's mute while recording
 //! (`advanced.mute_while_recording`).
 
+use super::output::run_timeout;
 use super::write_bytes_atomic;
 use anyhow::{Context, Result};
 use hako_core::voice::{SoundSettings, SoundTheme};
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 use tracing::warn;
 
 const RATE: u32 = 48_000;
+/// `wpctl` gets this long.
+const WPCTL_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sound {
@@ -273,23 +277,29 @@ impl Drop for Sounds {
 /// Mutes the default sink while recording and restores what it was.
 #[derive(Default)]
 pub struct SinkMute {
-    /// We muted it (it was not muted before).
-    muted: bool,
+    /// The sink we muted (it was not muted before), by id: the one
+    /// unmuted even if the default changed since. Kept until unmuted.
+    muted: Option<u32>,
 }
 
 impl SinkMute {
-    /// Mute now (no-op when it is muted already, by us or the user).
+    /// Mute now (no-op when it is muted already, by the user).
     pub fn mute(&mut self) {
-        if self.muted {
-            return;
+        if self.muted.is_some() {
+            // Its unmute failed: tried once more, then given up.
+            self.restore();
+            if let Some(id) = self.muted.take() {
+                warn!("voice: giving up unmuting sink {id}");
+            }
         }
-        match sink_muted() {
-            Ok(true) => {}
-            Ok(false) => {
-                if let Err(e) = set_sink_mute(true) {
+        let muted = default_sink().and_then(|id| Ok((id, sink_muted(id)?)));
+        match muted {
+            Ok((_, true)) => {}
+            Ok((id, false)) => {
+                if let Err(e) = set_sink_mute(id, true) {
                     warn!("voice: mute while recording: {e:#}");
                 } else {
-                    self.muted = true;
+                    self.muted = Some(id);
                 }
             }
             Err(e) => warn!("voice: mute while recording: {e:#}"),
@@ -298,29 +308,41 @@ impl SinkMute {
 
     /// Unmute if we muted it.
     pub fn restore(&mut self) {
-        if !std::mem::take(&mut self.muted) {
+        let Some(id) = self.muted else {
             return;
-        }
-        if let Err(e) = set_sink_mute(false) {
-            warn!("voice: unmuting the default sink: {e:#}");
+        };
+        match set_sink_mute(id, false) {
+            Ok(()) => self.muted = None,
+            Err(e) => warn!("voice: unmuting sink {id}: {e:#}"),
         }
     }
 }
 
 const DEFAULT_SINK: &str = "@DEFAULT_AUDIO_SINK@";
 
-fn sink_muted() -> Result<bool> {
-    let out = Command::new("wpctl")
-        .args(["get-volume", DEFAULT_SINK])
-        .stdin(Stdio::null())
-        .output()
-        .context("cannot run wpctl")?;
+fn wpctl(args: &[&str]) -> Result<String> {
+    let out = run_timeout(Command::new("wpctl").args(args), None, true, WPCTL_WAIT)?;
     anyhow::ensure!(
         out.status.success(),
         "wpctl: {}",
         String::from_utf8_lossy(&out.stderr).trim()
     );
-    Ok(parse_muted(&String::from_utf8_lossy(&out.stdout)))
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The default sink's node id.
+fn default_sink() -> Result<u32> {
+    parse_id(&wpctl(&["inspect", DEFAULT_SINK])?).context("wpctl inspect printed no id")
+}
+
+/// `id 51, type PipeWire:Interface:Node` -> 51.
+fn parse_id(out: &str) -> Option<u32> {
+    let id = out.trim_start().strip_prefix("id ")?.split(',').next()?;
+    id.trim().parse().ok()
+}
+
+fn sink_muted(id: u32) -> Result<bool> {
+    Ok(parse_muted(&wpctl(&["get-volume", &id.to_string()])?))
 }
 
 /// `Volume: 0.40 [MUTED]` -> true.
@@ -328,18 +350,8 @@ fn parse_muted(out: &str) -> bool {
     out.contains("[MUTED]")
 }
 
-fn set_sink_mute(on: bool) -> Result<()> {
-    let out = Command::new("wpctl")
-        .args(["set-mute", DEFAULT_SINK, if on { "1" } else { "0" }])
-        .stdin(Stdio::null())
-        .output()
-        .context("cannot run wpctl")?;
-    anyhow::ensure!(
-        out.status.success(),
-        "wpctl: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    Ok(())
+fn set_sink_mute(id: u32, on: bool) -> Result<()> {
+    wpctl(&["set-mute", &id.to_string(), if on { "1" } else { "0" }]).map(drop)
 }
 
 /// Write `pcm` (16 kHz mono) as a WAV at `path`.
@@ -399,5 +411,8 @@ mod tests {
     fn mute_state_is_read_from_wpctl() {
         assert!(parse_muted("Volume: 0.40 [MUTED]\n"));
         assert!(!parse_muted("Volume: 0.40\n"));
+        let inspect = "id 51, type PipeWire:Interface:Node\n    alsa.card = \"0\"\n";
+        assert_eq!(parse_id(inspect), Some(51));
+        assert_eq!(parse_id("Object '@X@' not found\n"), None);
     }
 }

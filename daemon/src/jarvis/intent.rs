@@ -259,16 +259,16 @@ fn number(w: &Words, at: usize) -> Option<(i64, usize)> {
             let word = w.get(i);
             let next = w.get(i + 1);
             if let Some(v) = unit_value(word) {
-                current += v;
+                current = current.checked_add(v)?;
             } else if (word == "a" || word == "an")
                 && !any
                 && matches!(next, "hundred" | "thousand")
             {
                 current = 1;
             } else if word == "hundred" && i > at {
-                current = current.max(1) * 100;
+                current = current.max(1).checked_mul(100)?;
             } else if word == "thousand" && i > at {
-                total += current.max(1) * 1000;
+                total = total.checked_add(current.max(1).checked_mul(1000)?)?;
                 current = 0;
             } else if word == "and" && any && unit_value(next).is_some() {
             } else {
@@ -277,17 +277,17 @@ fn number(w: &Words, at: usize) -> Option<(i64, usize)> {
             any = true;
             i += 1;
         }
-        any.then_some(total + current)
+        any.then_some(total.checked_add(current)?)
     };
     // "sixteen hundred" / "1 thousand"
     if value.is_some() && i > at {
         match w.get(i) {
             "hundred" => {
-                value = value.map(|v| v * 100);
+                value = value.and_then(|v| v.checked_mul(100));
                 i += 1;
             }
             "thousand" => {
-                value = value.map(|v| v * 1000);
+                value = value.and_then(|v| v.checked_mul(1000));
                 i += 1;
             }
             _ => {}
@@ -870,6 +870,15 @@ mod tests {
         assert_eq!(d("ninety seconds"), Some(90));
         assert_eq!(d("two minutes and thirty seconds"), Some(150));
         assert_eq!(d("five"), None);
+    }
+
+    #[test]
+    fn number_words_past_i64_are_no_number() {
+        let over = format!("one {}", "hundred ".repeat(10));
+        assert_eq!(number(&Words::new(&over), 0), None);
+        assert_eq!(find_number(&Words::new(&over)), None);
+        let max = format!("one {}", "hundred ".repeat(9));
+        assert_eq!(number(&Words::new(&max), 0), Some((10i64.pow(18), 10)));
     }
 
     #[test]

@@ -213,27 +213,31 @@ fn pad(bytes: &[u8], len: usize) -> Vec<u8> {
 }
 
 /// Read input reports until one satisfies `stop` or `timeout` passes; returns
-/// every report read. A zero timeout drains what is already queued.
+/// every report read. A zero timeout drains what is already queued. A real
+/// I/O error (unplugged, EIO) is returned, not taken for the end of the reports.
 fn read_reports(
     dev: &mut HidrawDevice,
     timeout: Duration,
     stop: impl Fn(&[u8]) -> bool,
-) -> Vec<Vec<u8>> {
+) -> Result<Vec<Vec<u8>>> {
     let deadline = Instant::now() + timeout;
     let mut out = Vec::new();
     let mut buf = [0u8; 64];
     // Bounded so a device streaming reports cannot pin the worker.
     for _ in 0..64 {
         let left = deadline.saturating_duration_since(Instant::now());
-        let Ok(n) = dev.read_timeout(&mut buf, left) else {
-            break;
+        let n = match dev.read_timeout(&mut buf, left) {
+            Ok(n) => n,
+            // `read_timeout` fails with an I/O error, or a plain one on timeout.
+            Err(e) if e.downcast_ref::<std::io::Error>().is_none() => break,
+            Err(e) => return Err(e),
         };
         out.push(buf[..n].to_vec());
         if stop(&buf[..n]) {
             break;
         }
     }
-    out
+    Ok(out)
 }
 
 /// Write `req`, then [`read_reports`].
@@ -244,17 +248,18 @@ fn exchange(
     stop: impl Fn(&[u8]) -> bool,
 ) -> Result<Vec<Vec<u8>>> {
     dev.write(req)?;
-    Ok(read_reports(dev, timeout, stop))
+    read_reports(dev, timeout, stop)
 }
 
 /// HIDIOCGINPUT (`_IOC(_IOC_READ|_IOC_WRITE, 'H', 0x0a, len)`); `buf[0]` is the report id.
-fn get_input_report(file: &File, buf: &mut [u8]) -> Result<()> {
+/// Returns the length read.
+fn get_input_report(file: &File, buf: &mut [u8]) -> Result<usize> {
     let req = crate::hid::hidioc(0x0a, buf.len());
     let ret = unsafe { libc::ioctl(file.as_raw_fd(), req, buf.as_mut_ptr()) };
     if ret < 0 {
         bail!("HIDIOCGINPUT: {}", std::io::Error::last_os_error());
     }
-    Ok(())
+    Ok((ret as usize).min(buf.len()))
 }
 
 fn int(s: &SettingsMap, key: SettingKey, default: i64) -> i64 {

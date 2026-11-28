@@ -599,11 +599,13 @@ fn store_table(q: &mut Query) -> Result<()> {
 }
 
 /// Read back a live DPI-table or sensor write `w` (the same reads the write
-/// was built from); other writes are not checked.
-fn check_live(q: &mut Query, w: &[u8]) -> Result<()> {
+/// was built from), and a brightness write that got no ack (`acked`: NGENUITY
+/// never reads brightness back from a mouse); other writes are not checked.
+fn check_live(q: &mut Query, w: &[u8], acked: bool) -> Result<()> {
     let (read, got, sent) = match w {
         [0x32, 0x01, ..] => (0x32, 2..60, 4..62),
         [0x36, 0x01, ..] => (0x36, 2..7, 4..9),
+        [0x40, 0x01, ..] if !acked => (0x40, 2..3, 4..5),
         _ => return Ok(()),
     };
     let back = q(&uni(read, 0x02, &[0]))?.context("the mouse did not answer")?;
@@ -933,7 +935,13 @@ impl UniversalMouse {
     /// within [`ACK_WAIT`] is not an error here (the read-backs check what
     /// matters).
     fn query(&mut self, req: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self.query_acked(req)?.0)
+    }
+
+    /// [`Self::query`], and whether an accepting ack arrived.
+    fn query_acked(&mut self, req: &[u8]) -> Result<(Option<Vec<u8>>, bool)> {
         let (cmd, sub) = (req[0], req[1]);
+        let mut acked = false;
         let write = is_write(cmd, sub);
         for attempt in 0..=ACK_RETRIES {
             let dev = self.dev.as_mut().context("not connected")?;
@@ -945,10 +953,11 @@ impl UniversalMouse {
                 self.event(r);
             }
             if let Some(reply) = reports.iter().find(|r| is_reply(r, cmd, sub)) {
-                return Ok(Some(reply.clone()));
+                return Ok((Some(reply.clone()), true));
             }
             let first = reports.iter().find_map(|r| ack_status(r, cmd, sub));
             if first != Some(ACK_FAILURE) {
+                acked = first.is_some();
                 break;
             }
             if attempt == ACK_RETRIES {
@@ -965,7 +974,7 @@ impl UniversalMouse {
                 self.spec.name
             );
         }
-        Ok(None)
+        Ok((None, acked))
     }
 
     fn event(&mut self, r: &[u8]) {
@@ -1042,13 +1051,13 @@ impl UniversalMouse {
             _ => bail!("unsupported setting {}", key.as_str()),
         };
         // Wait for the mouse's own reply (e.g. 43 02) so RF does not drop the next packet.
-        let reply = self.query(&packet)?;
+        let (reply, acked) = self.query_acked(&packet)?;
         // A preset write is answered by the mouse itself (universal.md §5.3);
         // other writes may get only the dongle's ack.
         if packet.starts_with(&[0x42, 0x02]) && reply.is_none() {
             bail!("the mouse did not answer the lighting write");
         }
-        check_live(&mut |req: &[u8]| self.query(req), &packet)
+        check_live(&mut |req: &[u8]| self.query(req), &packet, acked)
     }
 
     fn saving(&self) -> bool {
@@ -1146,7 +1155,7 @@ impl UniversalMouse {
     fn poll(&mut self) -> Result<()> {
         let dev = self.dev.as_mut().context("not connected")?;
         // Link, DPI-button and battery events arrive unsolicited.
-        for r in read_reports(dev, Duration::ZERO, |_| false) {
+        for r in read_reports(dev, Duration::ZERO, |_| false)? {
             self.event(&r);
         }
         if !self.cabled && self.last_link.is_none_or(|t| t.elapsed() >= LINK_POLL) {
@@ -1736,7 +1745,7 @@ impl DeviceAdapter for DartMouse {
             return Ok(());
         };
         // Status reports (DPI button, link, reset) arrive unsolicited.
-        for r in read_reports(dev, Duration::ZERO, |_| false) {
+        for r in read_reports(dev, Duration::ZERO, |_| false)? {
             self.status(&r);
         }
         let Some(dev) = self.dev.as_mut() else {
@@ -2156,17 +2165,35 @@ mod tests {
         };
         let w = dpi_write(&pad(&TABLE, 64), &edit).unwrap();
         m.query(&w).unwrap();
-        check_live(&mut |r: &[u8]| m.query(r), &w).unwrap();
+        check_live(&mut |r: &[u8]| m.query(r), &w, true).unwrap();
         // A write the mouse dropped, or no answer at all, is an error.
         let mut m = TwoSlots::new();
         m.drop_writes = true;
         m.query(&w).unwrap();
-        let err = check_live(&mut |r: &[u8]| m.query(r), &w).unwrap_err();
+        let err = check_live(&mut |r: &[u8]| m.query(r), &w, true).unwrap_err();
         assert!(err.to_string().contains("reads back"), "{err}");
-        let err = check_live(&mut |_: &[u8]| Ok(None), &w).unwrap_err();
+        let err = check_live(&mut |_: &[u8]| Ok(None), &w, true).unwrap_err();
         assert!(err.to_string().contains("did not answer"), "{err}");
-        // Brightness and presets have no read-back here.
-        check_live(&mut |_: &[u8]| Ok(None), &brightness_write(50)).unwrap();
+        // An acked brightness write is done at its ack; presets have no read-back here.
+        let b = brightness_write(50);
+        check_live(&mut |_: &[u8]| Ok(None), &b, true).unwrap();
+        check_live(
+            &mut |_: &[u8]| Ok(None),
+            &preset_write("off", [0; 3], ""),
+            false,
+        )
+        .unwrap();
+        // Without an ack the brightness is read back.
+        let mut m = TwoSlots::new();
+        m.query(&b).unwrap();
+        check_live(&mut |r: &[u8]| m.query(r), &b, false).unwrap();
+        let mut m = TwoSlots::new();
+        m.drop_writes = true;
+        m.query(&b).unwrap();
+        let err = check_live(&mut |r: &[u8]| m.query(r), &b, false).unwrap_err();
+        assert!(err.to_string().contains("reads back"), "{err}");
+        let err = check_live(&mut |_: &[u8]| Ok(None), &b, false).unwrap_err();
+        assert!(err.to_string().contains("did not answer"), "{err}");
     }
 
     #[test]

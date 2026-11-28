@@ -28,7 +28,9 @@ use hako_core::ipc::{
 use hako_core::mixer::{MixerFile, PatchMixerParams, Scene};
 use hako_core::net::{PatchNetParams, DISCOVERY_PORT};
 use hako_core::protocol::{is_new_error, AdapterEvent};
-use hako_core::remap::{CancelCaptureParams, ClearRemapParams, SetRemapParams, StartCaptureParams};
+use hako_core::remap::{
+    CancelCaptureParams, CaptureRole, ClearRemapParams, SetRemapParams, StartCaptureParams,
+};
 use hako_core::voice::{PatchVoiceParams, VoiceControlParams};
 use hako_core::VERSION;
 use std::collections::HashMap;
@@ -79,6 +81,9 @@ pub struct DaemonHub {
     /// One profile apply or save at a time (the startup apply included), so
     /// their values and `last_profile` never interleave.
     profiles: Mutex<()>,
+    /// While an apply or save holds `profiles`: whether a user's write landed
+    /// meanwhile (marked once it ends; the write's reply does not wait).
+    profile_work: std::sync::Mutex<Option<bool>>,
     remap: RemapEngine,
     /// Models whose last open failed, keyed by (vid, first pid).
     retry: std::sync::Mutex<HashMap<(u16, u16), Retry>>,
@@ -153,6 +158,7 @@ impl DaemonHub {
             started: Instant::now(),
             last_profile_applied: Mutex::new(false),
             profiles: Mutex::new(()),
+            profile_work: std::sync::Mutex::new(None),
             remap,
             retry: std::sync::Mutex::new(HashMap::new()),
             rescanned: std::sync::Mutex::new(HashMap::new()),
@@ -288,10 +294,12 @@ impl DaemonHub {
         {
             let mut retry = lock(&self.retry);
             forget_unplugged(&mut retry, &present);
+            // Also while a worker whose open timed out still holds the device.
             skip.extend(all_models(&present).filter(|m| {
-                retry
-                    .get(&retry_key(m))
-                    .is_some_and(|&(_, at, ..)| now < at)
+                worker::abandoned(m)
+                    || retry
+                        .get(&retry_key(m))
+                        .is_some_and(|&(_, at, ..)| now < at)
             }));
         }
         let ctx = DriverCtx {
@@ -455,6 +463,10 @@ impl DaemonHub {
         }
         let id = req.id;
         let p = match serde_json::from_value::<StartCaptureParams>(req.params) {
+            Ok(p) if p.role == CaptureRole::Target && p.source.is_none() => {
+                let e = "target capture needs a source button";
+                return (IpcResponse::err(id, "invalid_value", e), None);
+            }
             Ok(p) => p,
             Err(e) => {
                 return (
@@ -472,9 +484,20 @@ impl DaemonHub {
                 (IpcResponse::ok(id, snap), Some((p.device_id, session)))
             }
             Err(e) => (
-                IpcResponse::err(id, "invalid_value", format!("{e:#}")),
+                IpcResponse::err(id, self.remap_failure(&p.device_id), format!("{e:#}")),
                 None,
             ),
+        }
+    }
+
+    /// IPC code for a remap engine error the request's own checks did not
+    /// catch: the device is not registered, else the engine (stopped) or the
+    /// disk failed.
+    fn remap_failure(&self, device: &DeviceId) -> &'static str {
+        if self.remap.snapshot(device).is_err() {
+            "not_found"
+        } else {
+            "io"
         }
     }
 
@@ -739,15 +762,29 @@ impl DaemonHub {
                 let (audio, mixer) = (self.audio.clone(), self.mixer.clone());
                 let aux = load_app_config(&self.paths).map(|c| c.aux);
                 let reset = tokio::task::spawn_blocking(move || {
-                    // Its processes go first: the sweep below spares none.
-                    // Not stopped, the rest is still reset, and the reply says so.
-                    let mixer = mixer.reset();
-                    audio.reset_all()?;
-                    // Links a crashed daemon left are not in this one's state.
-                    if let Ok(aux) = aux {
-                        audio.remove_orphan_aux_links(&aux)?;
+                    // Each step runs even when another fails; the reply says
+                    // which did. The mixer's processes go first: the sweep
+                    // below spares none.
+                    let mut failures = Vec::new();
+                    if let Err(e) = mixer.reset() {
+                        failures.push(format!("{e:#}"));
                     }
-                    mixer
+                    if let Err(e) = audio.reset_all() {
+                        failures.push(format!("{e:#}"));
+                    }
+                    // Links a crashed daemon left are not in this one's state.
+                    match aux {
+                        Ok(aux) => {
+                            if let Err(e) = audio.remove_orphan_aux_links(&aux) {
+                                failures.push(format!("{e:#}"));
+                            }
+                        }
+                        Err(e) => failures.push(format!("line-in links not checked: {e:#}")),
+                    }
+                    if !failures.is_empty() {
+                        anyhow::bail!("{}", failures.join("; "));
+                    }
+                    Ok(())
                 })
                 .await
                 .unwrap_or_else(|e| Err(anyhow::anyhow!("reset task: {e}")));
@@ -767,10 +804,15 @@ impl DaemonHub {
                 }
             }
             Method::GetRemaps => {
-                match serde_json::from_value::<SnapshotParams>(req.params)
-                    .ok()
-                    .and_then(|p| p.device_id)
-                {
+                let want = if req.params.is_null() {
+                    None
+                } else {
+                    match serde_json::from_value::<SnapshotParams>(req.params) {
+                        Ok(p) => p.device_id,
+                        Err(e) => return IpcResponse::err(id, "invalid_value", format!("{e:#}")),
+                    }
+                };
+                match want {
                     Some(dev) => match self.remap.snapshot(&dev) {
                         Ok(snap) => IpcResponse::ok(id, snap),
                         Err(e) => IpcResponse::err(id, "not_found", format!("{e:#}")),
@@ -779,34 +821,48 @@ impl DaemonHub {
                 }
             }
             Method::SetRemap => match serde_json::from_value::<SetRemapParams>(req.params) {
-                Ok(p) => match self.remap.set_binding(p.device_id, p.binding) {
-                    Ok(snap) => {
-                        let _ = self.events.send(AdapterEvent::RemapsUpdated(snap.clone()));
-                        IpcResponse::ok(id, snap)
-                    }
-                    Err(e) => IpcResponse::err(id, "invalid_value", format!("{e:#}")),
+                Ok(p) => match p.binding.validate() {
+                    Err(e) => IpcResponse::err(id, "invalid_value", e),
+                    // Writes the remap file (fsync): off the runtime's workers.
+                    Ok(()) => match tokio::task::block_in_place(|| {
+                        self.remap.set_binding(p.device_id.clone(), p.binding)
+                    }) {
+                        Ok(snap) => {
+                            let _ = self.events.send(AdapterEvent::RemapsUpdated(snap.clone()));
+                            IpcResponse::ok(id, snap)
+                        }
+                        Err(e) => {
+                            IpcResponse::err(id, self.remap_failure(&p.device_id), format!("{e:#}"))
+                        }
+                    },
                 },
                 Err(e) => IpcResponse::err(id, "invalid_value", format!("{e:#}")),
             },
             Method::ClearRemap => match serde_json::from_value::<ClearRemapParams>(req.params) {
-                Ok(p) => match self.remap.clear_binding(p.device_id, p.source) {
+                Ok(p) => match tokio::task::block_in_place(|| {
+                    self.remap.clear_binding(p.device_id.clone(), p.source)
+                }) {
                     Ok(snap) => {
                         let _ = self.events.send(AdapterEvent::RemapsUpdated(snap.clone()));
                         IpcResponse::ok(id, snap)
                     }
-                    Err(e) => IpcResponse::err(id, "io", format!("{e:#}")),
+                    Err(e) => {
+                        IpcResponse::err(id, self.remap_failure(&p.device_id), format!("{e:#}"))
+                    }
                 },
                 Err(e) => IpcResponse::err(id, "invalid_value", format!("{e:#}")),
             },
             Method::StartCapture => self.start_capture(req).0,
             Method::CancelCapture => {
                 match serde_json::from_value::<CancelCaptureParams>(req.params) {
-                    Ok(p) => match self.remap.cancel_capture(p.device_id, p.keep) {
+                    Ok(p) => match self.remap.cancel_capture(p.device_id.clone(), p.keep) {
                         Ok(snap) => {
                             let _ = self.events.send(AdapterEvent::RemapsUpdated(snap.clone()));
                             IpcResponse::ok(id, snap)
                         }
-                        Err(e) => IpcResponse::err(id, "invalid_value", format!("{e:#}")),
+                        Err(e) => {
+                            IpcResponse::err(id, self.remap_failure(&p.device_id), format!("{e:#}"))
+                        }
                     },
                     Err(e) => IpcResponse::err(id, "invalid_value", format!("{e:#}")),
                 }
@@ -965,17 +1021,57 @@ impl DaemonHub {
         if keys.iter().all(|&key| profile_skips(key, controls)) {
             return;
         }
-        // After an apply or save in progress (they clear the flag).
+        // After an apply or save in progress (they clear the flag): that
+        // one marks it when it ends, as devices may keep it for long.
+        if let Some(landed) = lock(&self.profile_work).as_mut() {
+            *landed = true;
+            return;
+        }
+        // After a deletion in progress (it clears the flag).
         let _one_at_a_time = self.profiles.lock().await;
+        self.record_modified().await;
+    }
+
+    /// Run `work`, a profile apply or save (`profiles` held), then mark the
+    /// profile modified if a user's write landed meanwhile.
+    async fn run_profile_work<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        /// Ends the window even if `work` panics.
+        struct Window<'a>(&'a std::sync::Mutex<Option<bool>>);
+        impl Drop for Window<'_> {
+            fn drop(&mut self) {
+                lock(self.0).take();
+            }
+        }
+        *lock(&self.profile_work) = Some(false);
+        let window = Window(&self.profile_work);
+        let result = work.await;
+        let landed = lock(&self.profile_work).take() == Some(true);
+        drop(window);
+        if landed {
+            self.record_modified().await;
+        }
+        result
+    }
+
+    /// [`Self::mark_profile_modified`]'s write, `profiles` held.
+    async fn record_modified(&self) {
         let unmarked = load_app_config(&self.paths)
             .is_ok_and(|cfg| cfg.last_profile.is_some() && !cfg.last_profile_modified);
         if !unmarked {
             return;
         }
-        if let Err(e) = update_app_config(&self.paths, |cfg| {
-            cfg.last_profile_modified = cfg.last_profile.is_some();
-            Ok(())
-        }) {
+        let paths = self.paths.clone();
+        let marked = blocking(move || {
+            update_app_config(&paths, |cfg| {
+                cfg.last_profile_modified = cfg.last_profile.is_some();
+                Ok(())
+            })
+        })
+        .await;
+        if let Err(e) = marked {
             warn!("the profile could not be marked modified: {e:#}");
             self.push_error(format!(
                 "The last profile could not be marked modified, so the next start applies \
@@ -1004,6 +1100,11 @@ impl DaemonHub {
     /// layout (`mixer.toml` has the live one).
     async fn apply_profile(&self, name: &str, startup: bool) -> Result<()> {
         let _one_at_a_time = self.profiles.lock().await;
+        self.run_profile_work(self.apply_profile_locked(name, startup))
+            .await
+    }
+
+    async fn apply_profile_locked(&self, name: &str, startup: bool) -> Result<()> {
         let profile = match load_profile(&self.paths, name) {
             Err(e)
                 if e.root_cause()
@@ -1055,26 +1156,29 @@ impl DaemonHub {
             }
             let controls = snap.controls;
             for (k, v) in settings_from_profile_device(dev_map) {
-                let result = match SettingKey::parse(&k) {
+                let key = match SettingKey::parse(&k) {
                     Some(key) if profile_skips(key, &controls) => continue,
-                    Some(key) => h
-                        .set(key, profile_value(key, v, &controls))
-                        .await
-                        .map(|_| ()),
-                    None => Err(anyhow::anyhow!("unknown setting")),
+                    Some(key) => key,
+                    None => {
+                        failures.push(format!("{} {k}: unknown setting", m.name));
+                        continue;
+                    }
                 };
-                landed |= result.is_ok();
-                if let Err(error) = result {
-                    // A worker that does not answer would make every later
-                    // key wait out its own timeout.
-                    if DeviceHandle::unresponsive(&error) {
+                match h.set(key, profile_value(key, v, &controls)).await {
+                    Ok(_) => landed = true,
+                    // Refused before it reached the device: only this key.
+                    Err(error) if Refused::code(&error) == "invalid_value" => {
+                        failures.push(format!("{} {k}: {error:#}", m.name));
+                    }
+                    // A device that failed (or a worker that does not answer)
+                    // would make every later key wait out its own I/O.
+                    Err(error) => {
                         failures.push(format!(
                             "{} {k}: {error:#} (its other settings were skipped)",
                             m.name
                         ));
                         break;
                     }
-                    failures.push(format!("{} {k}: {error:#}", m.name));
                 }
             }
             let _ = self.events.send(AdapterEvent::Updated(h.snapshot()));
@@ -1099,11 +1203,15 @@ impl DaemonHub {
             // the next start must not apply the old one over it. (At start
             // `name` is the last profile already; it is tried again next time.)
             if landed && !startup {
-                let recorded = update_app_config(&self.paths, |cfg| {
-                    cfg.last_profile = Some(name.to_string());
-                    cfg.last_profile_modified = true;
-                    Ok(())
-                });
+                let (paths, name) = (self.paths.clone(), name.to_string());
+                let recorded = blocking(move || {
+                    update_app_config(&paths, |cfg| {
+                        cfg.last_profile = Some(name);
+                        cfg.last_profile_modified = true;
+                        Ok(())
+                    })
+                })
+                .await;
                 if let Err(e) = recorded {
                     return Err(error.context(format!(
                         "it could not be recorded as the last profile either: {e:#}"
@@ -1112,9 +1220,12 @@ impl DaemonHub {
             }
             return Err(error);
         }
-        set_last_profile(&self.paths, name).with_context(|| {
-            format!("applied {name:?}, but it could not be recorded as the last profile")
-        })?;
+        let (paths, owned) = (self.paths.clone(), name.to_string());
+        blocking(move || set_last_profile(&paths, &owned))
+            .await
+            .with_context(|| {
+                format!("applied {name:?}, but it could not be recorded as the last profile")
+            })?;
         info!("applied profile {name}");
         Ok(())
     }
@@ -1122,26 +1233,34 @@ impl DaemonHub {
     /// Delete a profile and forget it as the one applied at start.
     async fn delete_profile(&self, name: &str) -> Result<()> {
         let _one_at_a_time = self.profiles.lock().await;
-        if !delete_profile(&self.paths, name)? {
-            return Err(Refused::new("not_found", format!("no profile {name:?}")).into());
-        }
-        update_app_config(&self.paths, |cfg| {
-            if cfg.last_profile.as_deref() == Some(name) {
-                cfg.last_profile = None;
-                cfg.last_profile_modified = false;
+        let (paths, name) = (self.paths.clone(), name.to_string());
+        blocking(move || {
+            if !delete_profile(&paths, &name)? {
+                return Err(Refused::new("not_found", format!("no profile {name:?}")).into());
             }
-            Ok(())
+            update_app_config(&paths, |cfg| {
+                if cfg.last_profile.as_deref() == Some(name.as_str()) {
+                    cfg.last_profile = None;
+                    cfg.last_profile_modified = false;
+                }
+                Ok(())
+            })
+            .map(drop)
+            .with_context(|| {
+                format!("deleted {name:?}, but it could not be forgotten as the startup profile")
+            })
         })
-        .map(drop)
-        .with_context(|| {
-            format!("deleted {name:?}, but it could not be forgotten as the startup profile")
-        })
+        .await
     }
 
     /// Re-saving keeps what the live state does not have: the stored layout
     /// while the mixer is off, and the sections of devices not connected.
     async fn save_profile(&self, name: &str) -> Result<()> {
         let _one_at_a_time = self.profiles.lock().await;
+        self.run_profile_work(self.save_profile_locked(name)).await
+    }
+
+    async fn save_profile_locked(&self, name: &str) -> Result<()> {
         let old = match load_profile(&self.paths, name) {
             Ok(old) => Some(old),
             Err(e)
@@ -1215,10 +1334,14 @@ impl DaemonHub {
             devices,
             mixer: profile_layout(&state.file).or(old_mixer),
         };
-        save_profile(&self.paths, &profile)?;
-        set_last_profile(&self.paths, name).with_context(|| {
-            format!("saved {name:?}, but it could not be recorded as the last profile")
+        let (paths, name) = (self.paths.clone(), name.to_string());
+        blocking(move || {
+            save_profile(&paths, &profile)?;
+            set_last_profile(&paths, &name).with_context(|| {
+                format!("saved {name:?}, but it could not be recorded as the last profile")
+            })
         })
+        .await
     }
 
     pub async fn shutdown(&self) {
@@ -1231,11 +1354,13 @@ impl DaemonHub {
             .inspect_err(|_| warn!("shutdown: a discovery pass still runs; not waiting for it"));
         let handles: Vec<_> = lock(&self.devices).drain().map(|(_, h)| h).collect();
         stop_all(&handles).await;
-        // Capture closed, worker ended, the sink unmuted.
-        let voice = self.voice.clone();
-        let _ = tokio::task::spawn_blocking(move || voice.shutdown()).await;
-        let mixer = self.mixer.clone();
-        let _ = tokio::task::spawn_blocking(move || mixer.shutdown()).await;
+        // Capture closed, worker ended, the sink unmuted; and the mixer's
+        // graph down. At once: each may wait out its own 15 s.
+        let (voice, mixer) = (self.voice.clone(), self.mixer.clone());
+        let _ = tokio::join!(
+            tokio::task::spawn_blocking(move || voice.shutdown()),
+            tokio::task::spawn_blocking(move || mixer.shutdown()),
+        );
         // Tests share the session's audio with the running hakod: never torn down.
         if !cfg!(test) {
             if let Err(e) = self.audio.reset_all() {
@@ -1265,6 +1390,13 @@ async fn stop_all(handles: &[DeviceHandle]) {
     })
     .await
     .ok();
+}
+
+/// `f` (config writes: fsync) on the blocking pool, off the runtime's workers.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("config task: {e}")))
 }
 
 /// A panic elsewhere must not take every later request down with it: the
@@ -1676,6 +1808,7 @@ pub(crate) mod tests {
             started: Instant::now(),
             last_profile_applied: Mutex::new(false),
             profiles: Mutex::new(()),
+            profile_work: Default::default(),
             retry: Default::default(),
             rescanned: Default::default(),
             discovering: Mutex::new(()),
@@ -2335,6 +2468,42 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_profile_stops_writing_to_a_device_that_failed() {
+        let hub = hub("profile-io");
+        let model = fake_model(0x6a7b);
+        let id = fake_id(model, "x");
+        let unsaved = Unsaved(id.clone(), [("dpi".into(), SettingValue::Int(400))].into());
+        let h = DeviceHandle::spawn(
+            model,
+            Box::new(unsaved),
+            hub.events.clone(),
+            Vec::new(),
+            hub.paths.clone(),
+        )
+        .unwrap();
+        lock(&hub.devices).insert(id.key(), h.clone());
+        let settings = [("brightness", 50), ("dpi", 800)]
+            .map(|(k, v)| (k.to_string(), TomlSetting::Int(v)))
+            .into();
+        let profile = ProfileFile {
+            version: 1,
+            name: "p".into(),
+            devices: [(id.config_stem(), settings)].into(),
+            mixer: None,
+        };
+        save_profile(&hub.paths, &profile).unwrap();
+
+        let e = format!("{:#}", hub.apply_profile("p", false).await.unwrap_err());
+        assert!(
+            e.contains("brightness") && e.contains("other settings were skipped"),
+            "{e}"
+        );
+        assert_eq!(h.snapshot().settings["dpi"], SettingValue::Int(400), "{e}");
+        stop_all(&[h]).await;
+        close(hub);
+    }
+
+    #[tokio::test]
     async fn a_failed_startup_profile_is_kept_for_a_ui_that_connects_later() {
         let hub = hub("startup-error");
         update_app_config(&hub.paths, |cfg| {
@@ -2472,6 +2641,75 @@ pub(crate) mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// A mouse of its own (`pid`) the remap engine knows, without input nodes.
+    pub(crate) fn remappable(hub: &DaemonHub, pid: u16) -> DeviceId {
+        let model = fake_model(pid);
+        let id = fake_id(model, "x");
+        let pids = model.remap_pids(&id);
+        hub.remap
+            .attach(id.clone(), DeviceKind::Mouse, pids, "Fake");
+        id
+    }
+
+    // SetRemap / ClearRemap write inside `block_in_place`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remap_errors_say_whose_fault_they_are() {
+        use hako_core::remap::{EvdevKey, RemapBinding};
+        let hub = hub("remap-codes");
+        let id = remappable(&hub, 0x6a78);
+        let call = |method, params| IpcRequest {
+            id: serde_json::json!(1),
+            method,
+            params,
+        };
+        let code = |r: IpcResponse| r.error.map(|e| e.code);
+        let set = |source| serde_json::json!({"device_id": id, "binding": RemapBinding::tap(source, EvdevKey::BTN_LEFT)});
+
+        // Bad params are not a request for every device.
+        let got = hub
+            .handle(call(Method::GetRemaps, serde_json::json!({"device_id": 7})))
+            .await;
+        assert_eq!(code(got).as_deref(), Some("invalid_value"));
+        let got = hub.handle(call(Method::SetRemap, set(EvdevKey(0)))).await;
+        assert_eq!(code(got).as_deref(), Some("invalid_value"));
+        let target = serde_json::json!({"device_id": id, "role": "target"});
+        let got = hub.handle(call(Method::StartCapture, target)).await;
+        assert_eq!(code(got).as_deref(), Some("invalid_value"));
+        let other = fake_id(fake_model(0x6a79), "x");
+        let clear = serde_json::json!({"device_id": other, "source": EvdevKey::BTN_SIDE});
+        let got = hub.handle(call(Method::ClearRemap, clear)).await;
+        assert_eq!(code(got).as_deref(), Some("not_found"));
+
+        // The remap file cannot be written.
+        std::fs::remove_dir_all(&hub.paths.remaps_dir).unwrap();
+        std::fs::write(&hub.paths.remaps_dir, "").unwrap();
+        let got = hub
+            .handle(call(Method::SetRemap, set(EvdevKey::BTN_SIDE)))
+            .await;
+        assert_eq!(code(got).as_deref(), Some("io"));
+        close(hub);
+    }
+
+    #[tokio::test]
+    async fn a_write_during_a_profile_apply_does_not_wait_for_it_but_marks_it_after() {
+        let hub = hub("profile-busy");
+        hub.save_profile("p").await.unwrap();
+        let _one_at_a_time = hub.profiles.lock().await;
+        hub.run_profile_work(async {
+            let wait = Duration::from_millis(100);
+            tokio::time::timeout(wait, hub.mark_profile_modified(&[SettingKey::Dpi], &[]))
+                .await
+                .expect("the write waited for the apply");
+            // The apply clears the flag after that write landed.
+            set_last_profile(&hub.paths, "p")
+        })
+        .await
+        .unwrap();
+        assert!(load_app_config(&hub.paths).unwrap().last_profile_modified);
+        drop(_one_at_a_time);
+        close(hub);
     }
 
     #[tokio::test]

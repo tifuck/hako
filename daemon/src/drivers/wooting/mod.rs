@@ -158,6 +158,31 @@ fn reply_failure(reply: &[u8], cmd: u8) -> Option<u8> {
     (code != RESULT_OK).then_some(code)
 }
 
+/// Read the reply to `cmd` with `read` (one report, or `len` bytes over
+/// several when `one_report` is false); its failure code as [`reply_failure`].
+/// A reply cut short is judged by its header once that arrived.
+fn read_reply(
+    len: usize,
+    one_report: bool,
+    cmd: u8,
+    mut read: impl FnMut(&mut [u8]) -> Result<usize>,
+) -> Result<Option<u8>> {
+    let mut reply = vec![0u8; len];
+    let mut got = 0;
+    while got < reply.len() {
+        match read(&mut reply[got..]) {
+            Ok(n) => got += n,
+            // `read_timeout` fails with an I/O error, or a plain one on timeout.
+            Err(e) if got >= 4 && e.downcast_ref::<std::io::Error>().is_none() => break,
+            Err(e) => return Err(e.context(format!("reading the reply to command {cmd}"))),
+        }
+        if one_report {
+            break;
+        }
+    }
+    Ok(reply_failure(&reply[..got.min(reply.len())], cmd))
+}
+
 /// Feature report for a parameterless command (`wooting_usb_send_feature_buff`).
 fn command(proto: Proto, cmd: u8) -> [u8; 8] {
     if proto == Proto::V3 {
@@ -425,16 +450,13 @@ impl Wooting {
         let dev = self.dev.as_mut().context("not connected")?;
         dev.drain(Duration::ZERO);
         dev.set_feature(&mut command(self.proto, cmd))?;
-        let mut reply = vec![0u8; self.proto.reply_len()];
-        let mut got = 0;
         // Multi-report replies are one report; older ones may span several.
-        while got < reply.len() {
-            got += dev.read_timeout(&mut reply[got..], REPLY_WAIT)?;
-            if self.proto == Proto::V3 {
-                break;
-            }
-        }
-        Ok(reply_failure(&reply[..got.min(reply.len())], cmd))
+        read_reply(
+            self.proto.reply_len(),
+            self.proto == Proto::V3,
+            cmd,
+            |buf| dev.read_timeout(buf, REPLY_WAIT),
+        )
     }
 
     fn apply(&mut self) -> Result<()> {
@@ -590,6 +612,56 @@ mod tests {
         assert_eq!(reply_failure(&busy, 32), None);
         assert_eq!(reply_failure(&[0; 8], 33), None);
         assert_eq!(result_name(0x99), "overflow");
+    }
+
+    /// Hands out `reports` one per read, then times out like `read_timeout`.
+    fn reads(reports: Vec<Vec<u8>>) -> impl FnMut(&mut [u8]) -> Result<usize> {
+        let mut reports = reports.into_iter();
+        move |buf| {
+            let r = reports.next().context("hid read timeout on /dev/hidraw9")?;
+            buf[..r.len()].copy_from_slice(&r);
+            Ok(r.len())
+        }
+    }
+
+    #[test]
+    fn a_short_reply_is_judged_by_its_header() {
+        let part = |head: &[u8]| {
+            let mut r = vec![0u8; 64];
+            r[..head.len()].copy_from_slice(head);
+            r
+        };
+        // A V2 board's 256-byte reply in four reports.
+        let full = vec![
+            part(&[0xd0, 0xda, 33, 0x88]),
+            part(&[]),
+            part(&[]),
+            part(&[]),
+        ];
+        assert_eq!(read_reply(256, false, 33, reads(full)).unwrap(), None);
+        // Only the first report: its RESULT_OK decides, as would a failure code.
+        let ok = vec![part(&[0xd0, 0xda, 33, 0x88])];
+        assert_eq!(read_reply(256, false, 33, reads(ok)).unwrap(), None);
+        let busy = vec![part(&[0xd0, 0xda, 33, 0x77])];
+        assert_eq!(
+            read_reply(256, false, 33, reads(busy)).unwrap(),
+            Some(RESULT_BUSY)
+        );
+        // Nothing at all: an error naming the command.
+        let e = read_reply(256, false, 33, reads(vec![])).unwrap_err();
+        assert!(format!("{e:#}").contains("command 33"), "{e:#}");
+        // An I/O error is never taken for a short reply.
+        let mut first = true;
+        let e = read_reply(256, false, 32, |buf: &mut [u8]| {
+            if std::mem::take(&mut first) {
+                buf[..4].copy_from_slice(&[0xd0, 0xda, 32, 0x88]);
+                Ok(64)
+            } else {
+                Err(std::io::Error::from_raw_os_error(libc::ENODEV).into())
+            }
+        })
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("command 32"), "{e:#}");
     }
 
     #[test]

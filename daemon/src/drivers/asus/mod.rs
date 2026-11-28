@@ -178,11 +178,18 @@ fn open_omni(pid: u16, ctx: &DriverCtx) -> Opened {
     let keyboard = paired
         .iter()
         .find_map(|&d| keyboards::find_omni(d).map(|s| (s, d)));
+    let mut keyboard_error = None;
     if let Some((spec, d)) = keyboard.filter(|&(_, d)| !is_open(d)) {
-        let a = keyboards::KeyboardAdapter::open_paired(spec, pid, d, ctx.paths.clone())?;
-        out.push(Box::new(a));
+        // Nor does a failing keyboard drop the mouse.
+        match keyboards::KeyboardAdapter::open_paired(spec, pid, d, ctx.paths.clone()) {
+            Ok(a) => out.push(Box::new(a)),
+            Err(e) => {
+                warn!("Omni receiver {path}: keyboard {d:04x}: {e:#}");
+                keyboard_error = Some(e);
+            }
+        }
     }
-    match mouse_error {
+    match mouse_error.or(keyboard_error) {
         Some(e) if out.is_empty() => Err(e),
         _ => Ok(out),
     }

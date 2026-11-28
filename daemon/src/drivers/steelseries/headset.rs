@@ -821,7 +821,10 @@ pub(super) fn packets(
 /// The packets that re-send every stored setting, in control order (one EQ
 /// frame: the stored gains, else the stored preset's), and why each stored
 /// setting that cannot be encoded was left out.
-fn stored_packets(spec: &HeadsetSpec, settings: &SettingsMap) -> (Vec<Vec<Packet>>, Vec<String>) {
+fn stored_packets(
+    spec: &HeadsetSpec,
+    settings: &SettingsMap,
+) -> (Vec<(SettingKey, Vec<Packet>)>, Vec<String>) {
     let (mut all, mut skipped) = (Vec::new(), Vec::new());
     let mut eq_sent = false;
     for meta in controls(spec) {
@@ -841,7 +844,7 @@ fn stored_packets(spec: &HeadsetSpec, settings: &SettingsMap) -> (Vec<Vec<Packet
             meta.key
         };
         match packets(spec, &mut settings.clone(), key) {
-            Ok(p) => all.push(p),
+            Ok(p) => all.push((key, p)),
             Err(e) => {
                 warn!("stored {} not re-applied: {e:#}", key.as_str());
                 skipped.push(format!("{}: {e:#}", key.as_str()));
@@ -849,6 +852,27 @@ fn stored_packets(spec: &HeadsetSpec, settings: &SettingsMap) -> (Vec<Vec<Packet
         }
     }
     (all, skipped)
+}
+
+/// Send each stored setting's packets (from [`stored_packets`]): one the
+/// headset refuses is skipped and returned, a node that is `gone` aborts.
+fn send_stored(
+    link: &mut dyn Link,
+    all: Vec<(SettingKey, Vec<Packet>)>,
+    gone: impl Fn() -> bool,
+) -> Result<Vec<String>> {
+    let mut refused = Vec::new();
+    for (key, packets) in all {
+        if let Err(e) = packets.iter().try_for_each(|p| link.send(p)) {
+            if gone() {
+                return Err(e);
+            }
+            warn!("stored {} not re-applied: {e:#}", key.as_str());
+            refused.push(format!("{}: {e:#}", key.as_str()));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(refused)
 }
 
 /// `apply_stored`'s skipped settings as an error, if any.
@@ -947,7 +971,7 @@ impl HeadsetAdapter {
                 warn!("{name} chatmix: {e}");
             }
         }
-        if let Err(e) = a.poll() {
+        if let Err(e) = a.poll().and_then(not_reapplied) {
             warn!("{name} status: {e}");
             a.last_error = Some(e.to_string());
         }
@@ -972,18 +996,20 @@ impl HeadsetAdapter {
 
     /// Re-send every stored setting (they are volatile on the headset).
     /// Never saves: memory writes only happen for a user change in `set`.
-    /// A failed send aborts (the caller retries it all); a setting that
-    /// cannot be encoded is skipped and returned.
+    /// A send to a node that is gone aborts (the caller retries it all); a
+    /// setting that cannot be encoded or that the headset refuses is skipped
+    /// and returned.
     fn apply_stored(&mut self) -> Result<Vec<String>> {
-        let (all, skipped) = stored_packets(self.spec, &self.settings);
-        for p in all {
-            self.send(p)?;
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let (all, mut skipped) = stored_packets(self.spec, &self.settings);
+        let dev = self.dev.as_mut().context("no device")?;
+        let path = dev.path.clone();
+        skipped.extend(send_stored(dev, all, || !path.exists())?);
         Ok(skipped)
     }
 
-    fn poll(&mut self) -> Result<()> {
+    /// Read the status and re-apply the stored settings when the headset
+    /// comes online; returns the stored settings that were not re-applied.
+    fn poll(&mut self) -> Result<Vec<String>> {
         self.last_poll = Instant::now();
         let family = self.spec.family;
         let Some(req) = status_request(family) else {
@@ -991,9 +1017,9 @@ impl HeadsetAdapter {
             if !self.online {
                 let skipped = self.apply_stored()?;
                 self.online = true;
-                return not_reapplied(skipped);
+                return Ok(skipped);
             }
-            return Ok(());
+            return Ok(Vec::new());
         };
         let discrete = self.discrete;
         let dev = self.dev.as_mut().context("no device")?;
@@ -1005,7 +1031,7 @@ impl HeadsetAdapter {
         )?
         .and_then(|r| parse_status(family, discrete, &r));
         let Some(mut st) = status_or_keep(reply, &mut self.misses) else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         if family == Family::Arctis7 && self.spec.chatmix != ChatMix::None {
             st.chatmix = request(
@@ -1078,7 +1104,7 @@ impl HeadsetAdapter {
             Vec::new()
         };
         self.online = st.online;
-        not_reapplied(skipped)
+        Ok(skipped)
     }
 
     fn persist(&self, settings: &SettingsMap) -> Result<()> {
@@ -1176,10 +1202,13 @@ impl DeviceAdapter for HeadsetAdapter {
             return Ok(());
         }
         match self.poll() {
-            Ok(()) => {
+            // Settings the headset refused are reported, not counted as a
+            // lost device.
+            Ok(skipped) => {
                 self.failures = 0;
-                self.last_error = None;
-                Ok(())
+                let reapplied = not_reapplied(skipped);
+                self.last_error = reapplied.as_ref().err().map(|e| e.to_string());
+                reapplied
             }
             Err(e) => {
                 self.failures = self.failures.saturating_add(1);
@@ -1247,6 +1276,34 @@ mod tests {
         assert!(skipped[0].starts_with("mic_volume"), "{skipped:?}");
         assert!(not_reapplied(skipped).is_err());
         assert!(not_reapplied(Vec::new()).is_ok());
+    }
+
+    /// A stored setting the headset refuses is skipped and reported; the
+    /// others still go out. A node that is gone aborts the re-apply.
+    #[test]
+    fn reapply_skips_a_refused_setting() {
+        let mut s = SettingsMap::new();
+        s.insert("mic_side_tone".into(), SettingValue::Int(2));
+        s.insert("volume_limiter".into(), SettingValue::Bool(true));
+        let (all, _) = stored_packets(&NOVA7_SPEC, &s);
+        assert_eq!(all.len(), 2);
+        let (key, refused) = (all[0].0, all[0].1[0].clone());
+        let mut link = FakeLink {
+            refuse: Some(refused.clone()),
+            ..FakeLink::default()
+        };
+        let skipped = send_stored(&mut link, all.clone(), || false).unwrap();
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].starts_with(key.as_str()), "{skipped:?}");
+        assert_eq!(link.sent, all[1].1);
+        assert!(not_reapplied(skipped).is_err());
+
+        let mut link = FakeLink {
+            refuse: Some(refused),
+            ..FakeLink::default()
+        };
+        assert!(send_stored(&mut link, all, || true).is_err());
+        assert!(link.sent.is_empty());
     }
 
     #[test]
@@ -1592,10 +1649,15 @@ mod tests {
         sent: Vec<Packet>,
         asked: Vec<Vec<u8>>,
         replies: Vec<Option<Vec<u8>>>,
+        /// Fail the send of this packet, as a firmware that stalls it.
+        refuse: Option<Packet>,
     }
 
     impl Link for FakeLink {
         fn send(&mut self, packet: &Packet) -> Result<()> {
+            if self.refuse.as_ref() == Some(packet) {
+                bail!("Broken pipe (os error 32)");
+            }
             self.sent.push(match packet {
                 Packet::Output(b) => Packet::Output(b.clone()),
                 Packet::Feature(b) => Packet::Feature(b.clone()),

@@ -871,10 +871,11 @@ impl HeadsetAdapter {
             let mut reply = [0u8; 62];
             reply[0] = 0x06;
             let file = self.input.as_ref().context("no input-report handle")?;
-            get_input_report(file, &mut reply)?;
+            // Only what arrived: a short reply's tail would read as zeros.
+            let n = get_input_report(file, &mut reply)?;
             // Only a status reply carries the status layout.
             if packet[10] == ALPHA_S_STATUS {
-                vec![reply.to_vec()]
+                vec![reply[..n].to_vec()]
             } else {
                 vec![]
             }
@@ -1125,13 +1126,16 @@ impl DeviceAdapter for HeadsetAdapter {
             return Ok(());
         };
         // Mute button, link and battery notifications arrive unsolicited.
-        for r in read_reports(dev, Duration::ZERO, |_| false) {
-            self.handle(&r);
+        let drained = read_reports(dev, Duration::ZERO, |_| false);
+        if let Ok(reports) = &drained {
+            for r in reports {
+                self.handle(r);
+            }
+            if self.last_poll.is_some_and(|t| t.elapsed() < POLL) {
+                return Ok(());
+            }
         }
-        if self.last_poll.is_some_and(|t| t.elapsed() < POLL) {
-            return Ok(());
-        }
-        match self.poll() {
+        match drained.and_then(|_| self.poll()) {
             Ok(()) => {
                 self.failures = 0;
                 self.last_error = None;

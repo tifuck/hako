@@ -389,7 +389,8 @@ pub enum Battery {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct BatteryReport {
-    pub percent: u8,
+    /// `None` above 100 % (above 4 quarters): no reading.
+    pub percent: Option<u8>,
     pub charging: bool,
     /// Auto-off wire value (byte 5) and low-battery threshold (byte 6), raw.
     pub auto_off: u8,
@@ -399,9 +400,9 @@ pub struct BatteryReport {
 pub fn parse_battery(kind: Battery, resp: &Packet) -> BatteryReport {
     BatteryReport {
         percent: match kind {
-            Battery::Quarters => resp[4].saturating_mul(25).min(100),
-            Battery::QuartersAt6 => resp[6].saturating_mul(25).min(100),
-            _ => resp[4].min(100),
+            Battery::Quarters => (resp[4] <= 4).then(|| resp[4] * 25),
+            Battery::QuartersAt6 => (resp[6] <= 4).then(|| resp[6] * 25),
+            _ => (resp[4] <= 100).then_some(resp[4]),
         },
         charging: resp[9] > 0,
         auto_off: resp[5],
@@ -805,7 +806,7 @@ mod tests {
         assert_eq!(
             parse_battery(Battery::Percent, &r),
             BatteryReport {
-                percent: 85,
+                percent: Some(85),
                 charging: false,
                 auto_off: 0x03,
                 low_battery: 0x14
@@ -814,7 +815,15 @@ mod tests {
         r[4] = 3;
         r[9] = 1;
         let q = parse_battery(Battery::Quarters, &r);
-        assert_eq!((q.percent, q.charging), (75, true));
+        assert_eq!((q.percent, q.charging), (Some(75), true));
+        // Garbage is no reading, not a full battery.
+        r[4] = 0xff;
+        assert_eq!(parse_battery(Battery::Percent, &r).percent, None);
+        assert_eq!(parse_battery(Battery::Quarters, &r).percent, None);
+        r[4] = 5;
+        assert_eq!(parse_battery(Battery::Quarters, &r).percent, None);
+        r[4] = 100;
+        assert_eq!(parse_battery(Battery::Percent, &r).percent, Some(100));
 
         assert_eq!(auto_off_minutes(0xff), Some(0));
         assert_eq!(auto_off_minutes(3), Some(5));
@@ -970,7 +979,12 @@ mod tests {
         }
         // Strix Carry: battery quarters at byte 6.
         let b = parse_battery(Battery::QuartersAt6, &packet(&[0x12, 0x07, 0, 0, 0, 0, 3]));
-        assert_eq!(b.percent, 75);
+        assert_eq!(b.percent, Some(75));
+        let b = parse_battery(
+            Battery::QuartersAt6,
+            &packet(&[0x12, 0x07, 0, 0, 0, 0, 0xff]),
+        );
+        assert_eq!(b.percent, None);
     }
 
     #[test]

@@ -12,6 +12,7 @@ struct Log {
     killed: usize,
     played: Vec<Sound>,
     jobs: Vec<Job>,
+    cancelled: Vec<Option<u64>>,
     captures: usize,
     open: usize,
     mute: Vec<bool>,
@@ -96,6 +97,9 @@ impl Backend for Fake {
         if job != Job::Warm {
             lock(&self.log).jobs.push(job);
         }
+    }
+    fn cancel_output(&mut self, session: Option<u64>) {
+        lock(&self.log).cancelled.push(session);
     }
     fn mute(&mut self, on: bool) {
         lock(&self.log).mute.push(on);
@@ -329,7 +333,7 @@ fn batch_session_loads_lazily_buffers_and_outputs_segments_then_the_rest() {
     assert_eq!(t.engine(), EngineStatus::Idle);
     assert_eq!(t.m.entries.len(), 1);
     assert_eq!(t.m.entries[0].text, "Hello world. done");
-    assert_eq!(t.m.history.load(), t.m.entries);
+    assert_eq!(t.m.history.load().unwrap(), t.m.entries);
 }
 
 #[test]
@@ -411,6 +415,49 @@ fn streaming_fix_up_rewrites_only_this_utterance() {
 }
 
 #[test]
+fn after_failed_output_the_fix_up_only_appends() {
+    let mut t = setup("fixup-failed", |f| f.output.fix_up_at_end = true, None);
+    t.start(0);
+    t.worker(WorkerOut::Loaded { caps: caps(true) }, 10);
+    t.worker(
+        WorkerOut::Partial {
+            session: 1,
+            committed: "and so my ".into(),
+            tentative: String::new(),
+        },
+        100,
+    );
+    // Not all of it reached the window: erasing could delete other text.
+    t.m.handle(Ev::OutputFailed(Some(1), "no clipboard".into()), t.at(150));
+    t.stop(200);
+    t.worker(
+        WorkerOut::Final {
+            session: 1,
+            text: "and so, my friends".into(),
+            language: None,
+        },
+        300,
+    );
+    assert_eq!(t.texts(), ["and so my", " friends"]);
+    assert_eq!(
+        lock(&t.log).played,
+        [Sound::Start, Sound::Error, Sound::Stop]
+    );
+}
+
+#[test]
+fn fix_up_erases_graphemes_not_chars() {
+    // "e" + combining acute and a toned thumbs-up: two graphemes, five chars.
+    assert_eq!(
+        fix_up("cafe\u{301} \u{1F44D}\u{1F3FD}", "cafe\u{301}!"),
+        (2, "!".into())
+    );
+    // A grapheme that changes is erased whole.
+    assert_eq!(fix_up("cafe\u{301}", "cafe\u{300}"), (1, "e\u{300}".into()));
+    assert_eq!(fix_up("And so my", "And so, my"), (3, ", my".into()));
+}
+
+#[test]
 fn non_live_methods_output_per_segment_or_at_the_end() {
     let mut t = setup("paste", |f| f.output.method = OutputMethod::Paste, None);
     t.start(0);
@@ -485,6 +532,7 @@ fn cancel_outputs_nothing_and_tells_the_worker() {
         assert_eq!(log.played, [Sound::Start, Sound::Cancel]);
         assert_eq!(log.open, 0);
         assert_eq!(log.recording, [true, false]);
+        assert_eq!(log.cancelled, [Some(1)], "its queued output goes too");
     }
     // A late answer for the cancelled session is ignored.
     t.worker(
@@ -501,6 +549,59 @@ fn cancel_outputs_nothing_and_tells_the_worker() {
     // A discarded hold is a cancel too.
     t.start(1000);
     t.trigger(HotkeyAction::VoiceTranscribe, HotkeyEdge::Discard, 1050);
+    assert!(t.m.sessions.is_empty());
+    // With no session left, a cancel stops output still being typed.
+    t.trigger(HotkeyAction::VoiceCancel, HotkeyEdge::Fire, 1100);
+    assert_eq!(lock(&t.log).cancelled, [Some(1), Some(2), None]);
+}
+
+#[test]
+fn a_model_that_never_loads_fails_its_session() {
+    let mut t = setup("load-timeout", |_| {}, None);
+    t.start(0);
+    assert!(t.m.tick(t.at(1000)) <= t.at(120_000));
+    t.m.tick(t.at(119_999));
+    assert_eq!(t.m.sessions.len(), 1);
+    t.m.tick(t.at(120_000));
+    assert!(t.m.sessions.is_empty());
+    assert_eq!(lock(&t.log).killed, 1, "the stuck worker goes");
+    assert_eq!(lock(&t.log).played, [Sound::Start, Sound::Error]);
+    assert_eq!(
+        t.engine(),
+        EngineStatus::Error {
+            message: "the model did not load in 120 s".into()
+        }
+    );
+    // Started again only after the backoff.
+    t.start(120_100);
+    assert_eq!(lock(&t.log).spawned, 1);
+    t.m.tick(t.at(121_000));
+    assert_eq!(lock(&t.log).spawned, 2);
+}
+
+#[test]
+fn an_error_for_a_gone_session_is_not_a_load_failure() {
+    let mut t = setup("gone-error", |_| {}, None);
+    t.start(0);
+    assert!(t.m.loading.is_some());
+    t.worker(
+        WorkerOut::Error {
+            session: Some(99),
+            message: "cancelled".into(),
+        },
+        10,
+    );
+    assert_eq!(t.m.sessions.len(), 1);
+    assert!(t.m.loading.is_some());
+    assert_eq!(lock(&t.log).played, [Sound::Start]);
+    // No session: the load failed.
+    t.worker(
+        WorkerOut::Error {
+            session: None,
+            message: "bad file".into(),
+        },
+        20,
+    );
     assert!(t.m.sessions.is_empty());
 }
 
@@ -694,10 +795,44 @@ fn patch_saves_settings_then_runs_actions() {
     t.m.publish();
     assert_eq!(lock(&t.log).active.last(), Some(&false));
 
-    // Off: the worker goes.
+    // Off: the worker goes, and output not typed yet.
     t.m.patch(&[VoiceOp::SetEnabled { on: false }], t.at(50))
         .unwrap();
     assert_eq!(t.engine(), EngineStatus::Off);
+    assert_eq!(lock(&t.log).cancelled.last(), Some(&None));
+}
+
+#[test]
+fn a_failed_action_says_the_settings_were_saved() {
+    let mut t = setup("patch-action", |_| {}, None);
+    // A directory where the history file goes: it cannot be deleted.
+    std::fs::create_dir_all(t.m.dirs.history.join("history.jsonl")).unwrap();
+    let r = t.m.patch(
+        &[
+            VoiceOp::SetLanguage {
+                language: Some("en".into()),
+            },
+            VoiceOp::ClearHistory,
+        ],
+        t.at(0),
+    );
+    let Err(PatchError::Io(e)) = r else {
+        panic!("{:?}", r.map(|_| ()));
+    };
+    let e = format!("{e:#}");
+    assert!(
+        e.starts_with("settings saved; clearing the history failed: "),
+        "{e}"
+    );
+    assert_eq!(
+        load_voice(&t.m.paths).unwrap().language.as_deref(),
+        Some("en")
+    );
+    // Nothing saved first: the plain error.
+    let Err(PatchError::Io(e)) = t.m.patch(&[VoiceOp::ClearHistory], t.at(10)) else {
+        panic!("clearing should fail");
+    };
+    assert!(!format!("{e:#}").contains("settings saved"));
 }
 
 #[test]
@@ -1018,7 +1153,7 @@ fn the_wake_model_status_and_its_download_slot() {
     };
     t.m.download = Some((
         1,
-        Download::start("other".into(), "Q8_0".into(), vec![fetch], |_| {}),
+        Download::start("other".into(), "Q8_0".into(), vec![fetch], |_| {}).unwrap(),
     ));
     assert!(t.m.check_action(&VoiceOp::DownloadWake).is_err());
     assert!(!is_setting(&VoiceOp::DownloadWake));

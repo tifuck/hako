@@ -98,6 +98,9 @@ impl Caps {
     }
 }
 
+/// Bits per word of a sysfs bitmap: the kernel prints `unsigned long`s.
+const WORD_BITS: usize = 8 * std::mem::size_of::<libc::c_ulong>();
+
 /// Kernel bitmap text: hex words, most significant first.
 fn parse_bitmap(s: &str) -> Vec<u64> {
     s.split_whitespace()
@@ -107,7 +110,9 @@ fn parse_bitmap(s: &str) -> Vec<u64> {
 }
 
 fn bit(words: &[u64], n: usize) -> bool {
-    words.get(n / 64).is_some_and(|w| w >> (n % 64) & 1 == 1)
+    words
+        .get(n / WORD_BITS)
+        .is_some_and(|w| w >> (n % WORD_BITS) & 1 == 1)
 }
 
 /// Every `input/inputN` under a HID device.

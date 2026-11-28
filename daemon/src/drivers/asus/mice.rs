@@ -234,7 +234,7 @@ impl MouseAdapter {
         };
         self.online = true;
         if let Some(s) = self.battery.as_mut() {
-            s.percent = Some(b.percent);
+            s.percent = b.percent;
             s.charging = b.charging;
         }
         self.low_battery = Some(b.low_battery);
@@ -767,7 +767,9 @@ impl DeviceAdapter for MouseAdapter {
             };
             if self.last_poll.elapsed() >= every {
                 let was_online = self.online;
-                let _ = self.poll_battery();
+                if let Err(e) = self.poll_battery() {
+                    self.last_error = Some(format!("mouse not reachable: {e}"));
+                }
                 if self.online && !was_online {
                     info!("{} link up; re-applying settings", self.spec.name);
                     self.connect();

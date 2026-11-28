@@ -547,7 +547,7 @@ struct Session<'a> {
 
 impl Session<'_> {
     /// Run the loop until `ready` holds for the registry cache or `timeout`
-    /// passes; fails at once on Ctrl-C / SIGTERM or when a DSP child exits.
+    /// passes; fails at once when stopped (a signal) or a DSP child exits.
     fn pump(
         &mut self,
         timeout: Duration,

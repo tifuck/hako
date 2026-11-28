@@ -7,10 +7,11 @@ mod split;
 mod wake;
 
 use hako_core::voice::worker::{read_frame, write_msg, Frame, WorkerIn, WorkerOut};
-use hako_core::voice::ModelCaps;
+use hako_core::voice::{ModelCaps, SAMPLE_RATE};
 use split::{Event, Splitter, FRAME};
 use std::io::{self, BufReader, BufWriter, Stdout};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvError, Sender};
 use std::sync::{Arc, Mutex};
 use transcribe_cpp::{
     Backend, CancelToken, CommitPolicy, Feature, Model, ModelOptions, Pnc, RunOptions,
@@ -21,6 +22,9 @@ use transcribe_cpp::{
 const RESTART_MARGIN_MS: i64 = 15_000;
 /// Speech kept around a VAD segment when trimming silence.
 const PAD: usize = 3200;
+/// Wake mode (always on): audio queued past this many samples is dropped,
+/// so a slow spotter neither grows memory nor falls ever further behind.
+const WAKE_BACKLOG: usize = SAMPLE_RATE as usize;
 
 type Out = Arc<Mutex<BufWriter<Stdout>>>;
 
@@ -32,6 +36,60 @@ fn send(out: &Out, msg: &WorkerOut) {
 
 /// The session a `Cancel` may abort mid-decode.
 type Current = Arc<Mutex<Option<(u64, CancelToken)>>>;
+
+/// The stdin reader's end of the frame queue.
+struct Outbox {
+    tx: Sender<Frame<WorkerIn>>,
+    /// Samples sent and not received yet.
+    queued: Arc<AtomicUsize>,
+    wake: bool,
+}
+
+impl Outbox {
+    /// `false` once the main thread is gone. In wake mode audio past
+    /// `WAKE_BACKLOG` is dropped; messages and dictation audio never are.
+    fn send(&mut self, frame: Frame<WorkerIn>) -> bool {
+        match &frame {
+            Frame::Msg(WorkerIn::Wake { .. }) => self.wake = true,
+            Frame::Msg(WorkerIn::Load { .. } | WorkerIn::Begin { .. }) => self.wake = false,
+            Frame::Msg(_) => {}
+            Frame::Pcm(pcm) => {
+                if self.wake && self.queued.load(Ordering::Relaxed) >= WAKE_BACKLOG {
+                    return true;
+                }
+                self.queued.fetch_add(pcm.len(), Ordering::Relaxed);
+            }
+        }
+        self.tx.send(frame).is_ok()
+    }
+}
+
+/// The main thread's end of the frame queue.
+struct Inbox {
+    rx: Receiver<Frame<WorkerIn>>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl Inbox {
+    fn recv(&self) -> Result<Frame<WorkerIn>, RecvError> {
+        let frame = self.rx.recv()?;
+        if let Frame::Pcm(pcm) = &frame {
+            self.queued.fetch_sub(pcm.len(), Ordering::Relaxed);
+        }
+        Ok(frame)
+    }
+}
+
+fn inbox() -> (Outbox, Inbox) {
+    let (tx, rx) = mpsc::channel();
+    let queued = Arc::<AtomicUsize>::default();
+    let outbox = Outbox {
+        tx,
+        queued: queued.clone(),
+        wake: false,
+    };
+    (outbox, Inbox { rx, queued })
+}
 
 fn main() {
     transcribe_cpp::disable_logging();
@@ -54,7 +112,7 @@ fn main() {
     // Stdin is drained on its own thread so hakod never blocks writing
     // audio while a batch decode runs; Cancel aborts that decode.
     let current: Current = Arc::default();
-    let (tx, rx) = mpsc::channel();
+    let (mut outbox, rx) = inbox();
     {
         let current = current.clone();
         std::thread::spawn(move || {
@@ -67,7 +125,7 @@ fn main() {
                         }
                     }
                 }
-                if tx.send(frame).is_err() {
+                if !outbox.send(frame) {
                     break;
                 }
             }
@@ -139,14 +197,17 @@ fn main() {
                     s.batch(l, &run, pause_ms, vad)
                 };
                 *current.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                if let Err(message) = result {
-                    send(
+                match result {
+                    // Cancelled: the error is the abort (hakod dropped the session).
+                    Err(_) if s.token.is_cancelled() => {}
+                    Err(message) => send(
                         &out,
                         &WorkerOut::Error {
                             session: Some(session),
                             message,
                         },
-                    );
+                    ),
+                    Ok(()) => {}
                 }
             }
             Frame::Msg(WorkerIn::Wake {
@@ -307,7 +368,7 @@ impl Detector {
 struct Session<'a> {
     id: u64,
     out: &'a Out,
-    rx: &'a Receiver<Frame<WorkerIn>>,
+    rx: &'a Inbox,
     token: CancelToken,
 }
 
@@ -590,5 +651,52 @@ fn join(a: &str, b: &str) -> String {
         (true, _) => b.to_string(),
         (_, true) => a.to_string(),
         _ => format!("{a} {b}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pcm(n: usize) -> Frame<WorkerIn> {
+        Frame::Pcm(vec![0.0; n])
+    }
+
+    #[test]
+    fn wake_audio_past_the_backlog_is_dropped_never_a_message_or_dictation() {
+        let (mut tx, rx) = inbox();
+        let half = WAKE_BACKLOG / 2;
+        let wake = Frame::Msg(WorkerIn::Wake {
+            session: 1,
+            model_dir: String::new(),
+            keywords: Vec::new(),
+            threshold: 0.0,
+            boost: 0.0,
+        });
+        let end = Frame::Msg(WorkerIn::End { session: 1 });
+        for f in [wake.clone(), pcm(half), pcm(half), pcm(half), end.clone()] {
+            assert!(tx.send(f));
+        }
+        for f in [wake, pcm(half), pcm(half), end] {
+            assert_eq!(rx.recv(), Ok(f));
+        }
+        // Received audio frees the backlog.
+        assert!(tx.send(pcm(half)));
+        assert_eq!(rx.recv(), Ok(pcm(half)));
+
+        let load = Frame::Msg(WorkerIn::Load {
+            path: String::new(),
+            vad: None,
+            device: None,
+            cpu_only: true,
+        });
+        assert!(tx.send(load.clone()));
+        for _ in 0..3 {
+            assert!(tx.send(pcm(WAKE_BACKLOG)));
+        }
+        assert_eq!(rx.recv(), Ok(load));
+        for _ in 0..3 {
+            assert_eq!(rx.recv(), Ok(pcm(WAKE_BACKLOG)));
+        }
     }
 }

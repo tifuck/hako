@@ -31,7 +31,7 @@ use anyhow::{bail, Context, Result};
 use hako_core::catalog::{SettingKey, SettingMeta, SettingOption, SettingValue, SettingsMap};
 use hako_core::config::{get_setting, merge_setting, ConfigPaths};
 use hako_core::device::{BatteryState, DeviceId, DeviceKind, DeviceSnapshot};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
@@ -87,19 +87,26 @@ fn open(_pid: u16, ctx: &DriverCtx) -> Opened {
         Err(e) if out.is_empty() && pro2_err.is_none() => return Err(e),
         Err(e) => warn!("PRO 2 receiver: other slots: {e}"),
     }
-    // Every rescan without a PRO 2 paired fails the same way: warn once.
-    static WARNED: AtomicBool = AtomicBool::new(false);
+    // Every rescan without a PRO 2 paired fails the same way: warn once per
+    // cause.
+    static WARNED: Mutex<String> = Mutex::new(String::new());
+    let mut warned = WARNED.lock().unwrap_or_else(|p| p.into_inner());
     match pro2_err {
         Some(e) if out.is_empty() && held.is_none() => Err(e),
         Some(e) => {
-            if WARNED.swap(true, Ordering::Relaxed) {
-                debug!("PRO 2: {e}");
+            let msg = format!("{e:#}");
+            if *warned == msg {
+                debug!("PRO 2: {msg}");
             } else {
-                warn!("PRO 2: {e}");
+                warn!("PRO 2: {msg}");
+                *warned = msg;
             }
             Ok(out)
         }
-        None => Ok(out),
+        None => {
+            warned.clear();
+            Ok(out)
+        }
     }
 }
 
@@ -245,14 +252,14 @@ impl LogitechMouseAdapter {
                 }
                 Err(e) => {
                     warn!("hidpp probe: {e}");
-                    self.last_error = Some(e.to_string());
+                    self.last_error = Some(format!("{e:#}"));
                 }
             }
         }
         if self.has_rgb && self.rgb_slots.is_empty() {
             if let Err(e) = self.probe_rgb_cluster() {
                 warn!("rgb 0x8071 probe: {e}");
-                self.last_error = Some(e.to_string());
+                self.last_error = Some(format!("{e:#}"));
             }
         }
         // Onboard mode stays until the user writes DPI / rate / lighting:
@@ -265,7 +272,7 @@ impl LogitechMouseAdapter {
         if self.has_rgb {
             if let Err(e) = self.apply_lighting() {
                 warn!("logitech lighting restore: {e}");
-                self.last_error = Some(e.to_string());
+                self.last_error = Some(format!("{e:#}"));
             }
         }
     }
@@ -450,7 +457,7 @@ impl LogitechMouseAdapter {
     fn sync_from_device(&mut self) -> Result<()> {
         let mut failed = Vec::new();
         let mut read = |r: Result<[u8; 20]>, what: &str| {
-            r.map_err(|e| failed.push(format!("{what}: {e}"))).ok()
+            r.map_err(|e| failed.push(format!("{what}: {e:#}"))).ok()
         };
         if let Some(idx) = self.feat.dpi {
             if self.feat.dpi_is_ext {
@@ -603,10 +610,10 @@ impl LogitechMouseAdapter {
             bail!("lighting effects not read from the mouse yet");
         }
         // Resolve the cluster slot for this effect. Only effects the device
-        // enumerated are offered in the UI, so an unknown id means "nothing to
-        // do" — never fall back to a guessed slot (that lights the wrong effect).
+        // enumerated are offered in the UI, so an unknown id is refused —
+        // never fall back to a guessed slot (that lights the wrong effect).
         let Some(&slot) = self.rgb_slots.get(&effect.effect_id()) else {
-            return Ok(());
+            bail!("the mouse has no {} effect", effect.as_str());
         };
         // Solaar RGBControl claim: take LED power management from the firmware
         // (PROFILE_MANAGEMENT fn 0x60 [05], else ONBOARD_PROFILES host mode),
@@ -881,8 +888,8 @@ fn defaults(s: &mut SettingsMap) {
 }
 
 /// [`crate::drivers::sanitize_saved`] before the probe: the effect is left
-/// alone, as the mouse's effect list is not known yet (`apply_lighting` skips
-/// an effect it lacks); a dropped value gets its default.
+/// alone, as the mouse's effect list is not known yet (`apply_lighting`
+/// refuses an effect it lacks); a dropped value gets its default.
 fn sanitize(s: &mut SettingsMap) {
     let offered: Vec<_> = controls(true, MouseEffectKind::Static, &Default::default(), &[])
         .into_iter()
@@ -1011,7 +1018,7 @@ impl DeviceAdapter for LogitechMouseAdapter {
         if let Err(e) = result {
             // The device kept its old value; so do the UI and the file.
             self.settings = before;
-            self.last_error = Some(e.to_string());
+            self.last_error = Some(format!("{e:#}"));
             return Err(e);
         }
         self.last_error = None;

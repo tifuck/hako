@@ -33,7 +33,7 @@
 
 use super::generic::{classify, kernel_battery};
 use super::{DeviceAdapter, DriverCtx, Fallback, Opened};
-use crate::hid::{descriptor_items, enumerate_hidraw, HidDeviceInfo, HidrawDevice};
+use crate::hid::{descriptor_items, enumerate_hidraw, HidDeviceInfo, HidrawDevice, HIDIOC_MAX_LEN};
 use anyhow::{bail, ensure, Context, Result};
 use hako_core::catalog::{SettingKey, SettingMeta, SettingOption, SettingValue, SettingsMap};
 use hako_core::config::{get_setting, merge_setting, ConfigPaths};
@@ -214,11 +214,15 @@ impl Layout {
 }
 
 /// Walk a report descriptor: the first LampArray application collection and
-/// the fields of its report collections.
+/// the fields of its report collections. A descriptor that uses Push / Pop,
+/// or a LampArray field whose usages mix a Usage Minimum / Maximum range with
+/// single usages, is refused: offsets or usages would not line up.
 fn layout(desc: &[u8]) -> Option<Layout> {
     let mut out: Option<Layout> = None;
     let (mut page, mut size, mut count, mut id) = (0u32, 0u32, 0u32, 0u8);
     let mut usages: Vec<u32> = Vec::new();
+    // A Usage Minimum / Maximum came with `usages` (ranges are not expanded).
+    let mut ranged = false;
     let mut depth = 0u32;
     let mut app: Option<u32> = None;
     // (depth, report usage) of the report collection being read.
@@ -231,6 +235,9 @@ fn layout(desc: &[u8]) -> Option<Layout> {
             0x74 => size = value,
             0x84 => id = value as u8,
             0x94 => count = value,
+            // Push / Pop: the global state they restore is not tracked.
+            0xa4 | 0xb4 => return None,
+            0x18 | 0x28 => ranged = true,
             // Usage (local); a 4-byte usage already carries its page.
             0x08 => usages.push(if value > 0xffff {
                 value
@@ -249,6 +256,7 @@ fn layout(desc: &[u8]) -> Option<Layout> {
                         .map(|u| (depth, u & 0xffff));
                 }
                 usages.clear();
+                ranged = false;
             }
             0xc0 => {
                 if sub.is_some_and(|(d, _)| d == depth) {
@@ -259,6 +267,7 @@ fn layout(desc: &[u8]) -> Option<Layout> {
                 }
                 depth = depth.saturating_sub(1);
                 usages.clear();
+                ranged = false;
             }
             // Input / Output / Feature.
             0x80 | 0x90 | 0xb0 => {
@@ -281,7 +290,9 @@ fn layout(desc: &[u8]) -> Option<Layout> {
                         ..Report::default()
                     });
                     if r.id == id && r.output == (tag == 0x90) {
-                        if count as usize > MAX_FIELDS - r.fields.len() {
+                        if count as usize > MAX_FIELDS - r.fields.len()
+                            || (ranged && !usages.is_empty())
+                        {
                             return None;
                         }
                         for i in 0..count {
@@ -300,6 +311,7 @@ fn layout(desc: &[u8]) -> Option<Layout> {
                     }
                 }
                 usages.clear();
+                ranged = false;
             }
             _ => {}
         }
@@ -339,7 +351,10 @@ struct Protocol {
 
 fn protocol(desc: &[u8]) -> Option<Protocol> {
     let l = layout(desc)?;
-    let feature = |r: Option<Report>, usages: &[u32]| r.filter(|r| !r.output && r.has(usages));
+    // A report's buffer (report ID first) must fit a feature ioctl.
+    let fits = |r: &Report| r.len < HIDIOC_MAX_LEN;
+    let feature =
+        |r: Option<Report>, usages: &[u32]| r.filter(|r| !r.output && r.has(usages) && fits(r));
     // Intensity is optional: Razer's firmware declares neither its level
     // count nor its update channel.
     // Without LampUpdateFlags no update would ever complete.
@@ -354,12 +369,21 @@ fn protocol(desc: &[u8]) -> Option<Protocol> {
         attributes: feature(l.attributes, &[LAMP_COUNT])?,
         request: feature(l.request, &[LAMP_ID])?,
         response: feature(l.response, &response)?,
-        update: l
-            .range
-            .filter(|r| r.has(&range))
-            .or(l.multi.filter(|r| r.has(&multi)))?,
+        update: l.range.filter(|r| r.has(&range) && fits(r)).or(l
+            .multi
+            .filter(|r| r.has(&multi) && fits(r) && channels_per_lamp(r)))?,
         control: feature(l.control, &[AUTONOMOUS_MODE]),
     })
+}
+
+/// Every LampId slot of a multi update report has its own field of each
+/// colour channel, and of intensity when there is one: `put` skips a missing
+/// field, which would leave that lamp's channel at zero.
+fn channels_per_lamp(r: &Report) -> bool {
+    let lamps = r.count(LAMP_ID);
+    CHANNELS
+        .iter()
+        .all(|&c| r.count(c) >= lamps || (c == CHANNELS[3] && r.count(c) == 0))
 }
 
 /// ERE for the udev rule, over `od -An -tx1` output (" xx" per byte): a
@@ -1118,6 +1142,75 @@ mod tests {
         let most = report(&[0x09, 0x03, 0x75, 0x08, 0x96, lo, hi, 0xb1, 0x02]);
         let attributes = layout(&most).unwrap().attributes.unwrap();
         assert_eq!(attributes.fields.len(), MAX_FIELDS);
+    }
+
+    /// Where `pattern` starts in `desc`.
+    fn find(desc: &[u8], pattern: &[u8]) -> usize {
+        desc.windows(pattern.len())
+            .position(|w| w == pattern)
+            .unwrap()
+    }
+
+    #[test]
+    fn push_pop_and_mixed_usage_ranges_are_refused() {
+        let push = [&SPEC[..6], &[0xa4, 0xb4][..], &SPEC[6..]].concat();
+        assert!(protocol(&push).is_none());
+        // Response levels with a one-usage range first: in order it is
+        // 2e R G B I prog, unexpanded R G B I prog prog (shifted by one).
+        let levels = [
+            0x09, 0x28, 0x09, 0x29, 0x09, 0x2a, 0x09, 0x2b, 0x09, 0x2c, 0x09, 0x2d,
+        ];
+        let at = find(SPEC, &levels);
+        let with = |first: &[u8]| {
+            let mut usages = first.to_vec();
+            usages.extend_from_slice(&levels[..10]);
+            [&SPEC[..at], &usages, &SPEC[at + levels.len()..]].concat()
+        };
+        assert!(protocol(&with(&[0x09, 0x2e])).is_some());
+        assert!(protocol(&with(&[0x19, 0x2e, 0x29, 0x2e])).is_none());
+    }
+
+    #[test]
+    fn every_multi_update_slot_needs_its_channels() {
+        // No usable range report: multi updates.
+        let mut desc = SPEC.to_vec();
+        let range = find(&desc, &[0x09, 0x60, 0xa1, 0x02]);
+        desc[range + 5] = 0x56;
+        assert_eq!(protocol(&desc).unwrap().update.id, 4);
+        // The last slot's Red (then Intensity) field is another usage.
+        let last = find(
+            &desc,
+            &[0x09, 0x51, 0x09, 0x52, 0x09, 0x53, 0x09, 0x54, 0x15],
+        );
+        for at in [last + 1, last + 7] {
+            let mut short = desc.clone();
+            short[at] = 0x56;
+            assert!(protocol(&short).is_none(), "{at}");
+        }
+        // No Intensity field at all is fine (RGB-only lamps).
+        let multi = find(&desc, &[0x09, 0x50, 0xa1, 0x02]);
+        let mut rgb = desc.clone();
+        for i in multi..range {
+            if rgb[i..].starts_with(&[0x09, 0x54]) {
+                rgb[i + 1] = 0x56;
+            }
+        }
+        let p = protocol(&rgb).unwrap();
+        assert_eq!((p.update.id, p.update.count(0x54)), (4, 0));
+    }
+
+    #[test]
+    fn reports_too_long_for_a_feature_ioctl_are_refused() {
+        // Constant padding after the request's LampId: 32 bits x `n`.
+        let request = find(SPEC, &[0x85, 0x02, 0x09, 0x20, 0xa1, 0x02]) + 6 + 15;
+        let padded = |n: u16| {
+            let [lo, hi] = n.to_le_bytes();
+            let pad = [0x75, 0x20, 0x96, lo, hi, 0xb1, 0x03];
+            [&SPEC[..request], &pad, &SPEC[request..]].concat()
+        };
+        let most = protocol(&padded(4095)).unwrap();
+        assert_eq!(most.request.len, HIDIOC_MAX_LEN - 1);
+        assert!(protocol(&padded(4096)).is_none());
     }
 
     fn temp_root(name: &str) -> PathBuf {
