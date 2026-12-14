@@ -1189,6 +1189,28 @@ fn headroom_left(
         .collect()
 }
 
+/// The device nodes `scene`'s hardware inputs and outputs take, each once.
+fn device_nodes(scene: &Scene) -> Vec<&str> {
+    let sources = scene.inputs.iter().flat_map(|input| match &input.kind {
+        InputKind::Hardware { sources } => sources.iter().map(|s| s.node.as_str()).collect(),
+        InputKind::Virtual { .. } => Vec::new(),
+    });
+    let sinks = scene
+        .outputs
+        .iter()
+        .filter_map(|output| match &output.kind {
+            OutputKind::Hardware { sink, .. } => Some(sink.as_str()),
+            OutputKind::Virtual { .. } => None,
+        });
+    let mut nodes: Vec<&str> = Vec::new();
+    for node in sources.chain(sinks) {
+        if !nodes.contains(&node) {
+            nodes.push(node);
+        }
+    }
+    nodes
+}
+
 /// `(Source::alsa_input, Source::capture_percent)`.
 type CardWant = (Option<String>, Option<u8>);
 
@@ -1569,6 +1591,28 @@ impl MixerGraph {
     pub fn reap(&mut self) {
         self.unreaped
             .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    }
+
+    /// Close the devices `scene` records from and plays to; PipeWire opens
+    /// them again at once. A USB reset on system resume can leave an open
+    /// stream's timing stale: every device following its clock then resyncs
+    /// several times a second (crackling) until it is reopened.
+    pub fn reopen_devices(&self, scene: &Scene) {
+        let Ok(engine) = engine() else {
+            return;
+        };
+        let nodes: Vec<(u32, &str)> = engine.with_graph(|graph| {
+            device_nodes(scene)
+                .into_iter()
+                .filter_map(|name| Some((graph.node_id(name)?, name)))
+                .collect()
+        });
+        for (id, name) in nodes {
+            match engine.suspend(id) {
+                Ok(()) => info!("mixer: {name} reopened"),
+                Err(e) => warn!("mixer: reopening {name}: {e:#}"),
+            }
+        }
     }
 
     /// Fails if a strip's process has exited.
@@ -2434,6 +2478,16 @@ mod tests {
                 ),
             ],
         }
+    }
+
+    #[test]
+    fn device_nodes_are_the_hardware_sources_and_sinks_once() {
+        let mut scene = scene();
+        scene.outputs[1].kind = OutputKind::Hardware {
+            sink: "mic-a".into(),
+            description: String::new(),
+        };
+        assert_eq!(device_nodes(&scene), ["mic-a", "mic-b", "headset"]);
     }
 
     fn defs(scene: &Scene) -> Vec<(StripKey, StripDef)> {

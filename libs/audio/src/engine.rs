@@ -330,6 +330,7 @@ enum Request {
     SetDefaultSink(Option<String>, Reply),
     SetTarget(u32, Option<String>, Reply),
     SetProps(u32, Vec<u8>, Reply),
+    Suspend(u32, Reply),
 }
 
 impl Request {
@@ -340,7 +341,8 @@ impl Request {
             | Request::Destroy(_, reply)
             | Request::SetDefaultSink(_, reply)
             | Request::SetTarget(_, _, reply)
-            | Request::SetProps(_, _, reply) => reply,
+            | Request::SetProps(_, _, reply)
+            | Request::Suspend(_, reply) => reply,
         };
         let _ = reply.send(Err(message.to_string()));
     }
@@ -507,6 +509,12 @@ impl Engine {
     /// `set_param(Props)` on a node (pod from `volume_pod` / `params_pod`).
     pub fn set_props(&self, node: u32, pod: Vec<u8>) -> Result<()> {
         self.request(|reply| Request::SetProps(node, pod, reply))
+            .map(drop)
+    }
+
+    /// Suspend a node: a device closes, and opens again when next needed.
+    pub fn suspend(&self, node: u32) -> Result<()> {
+        self.request(|reply| Request::Suspend(node, reply))
             .map(drop)
     }
 }
@@ -900,6 +908,17 @@ impl Conn {
                     }
                 }
             }
+            Request::Suspend(node, reply) => match self.bound.borrow().nodes.get(&node) {
+                Some((_, proxy)) => {
+                    proxy.send_command(&spa::node::command::NodeCommand::new(
+                        spa::node::command::NodeCommandId::SUSPEND,
+                    ));
+                    self.reply_after_sync(proxy.upcast_ref().id(), reply);
+                }
+                None => {
+                    let _ = reply.send(Err(format!("PipeWire node {node} is gone")));
+                }
+            },
         }
     }
 

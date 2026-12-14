@@ -49,6 +49,8 @@ const RECOVERED_AFTER: Duration = Duration::from_secs(60);
 const MAX_CRASHES: u32 = 5;
 /// A failed `AudioService::mixer_default` is tried again after this.
 const DEFAULT_RETRY: Duration = Duration::from_secs(5);
+/// Time spent suspended beyond which the system counts as resumed.
+const SLEPT: Duration = Duration::from_secs(1);
 
 enum Cmd {
     Apply(MixerFile, Option<mpsc::Sender<()>>),
@@ -175,6 +177,7 @@ impl MixerService {
             game_failed: None,
             latency,
             listing_failed: None,
+            suspended: time_suspended(),
             audio: audio.clone(),
             shared: shared.clone(),
         };
@@ -679,6 +682,32 @@ fn restart_wait(crashes: &mut u32, ran: Duration) -> Option<Duration> {
     (*crashes < MAX_CRASHES).then_some(wait)
 }
 
+/// How long the system has been suspended since boot: `CLOCK_BOOTTIME`
+/// counts suspended time, `CLOCK_MONOTONIC` does not.
+fn time_suspended() -> Duration {
+    let read = |clock| {
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `t` is a valid timespec for clock_gettime to fill.
+        unsafe { libc::clock_gettime(clock, &mut t) };
+        Duration::new(
+            t.tv_sec.max(0) as u64,
+            t.tv_nsec.clamp(0, 999_999_999) as u32,
+        )
+    };
+    read(libc::CLOCK_BOOTTIME).saturating_sub(read(libc::CLOCK_MONOTONIC))
+}
+
+/// The system was suspended for at least `SLEPT` since `last` (then
+/// `now`, as `time_suspended` gave it).
+fn woke(last: &mut Duration, now: Duration) -> bool {
+    let slept = now.saturating_sub(*last) >= SLEPT;
+    *last = now;
+    slept
+}
+
 /// Queue `cmd` for the restart; a dial report replaces one right before it
 /// (each would be a full sync).
 fn queue(backlog: &mut VecDeque<Cmd>, cmd: Cmd) {
@@ -801,6 +830,8 @@ struct Actor {
     latency: u32,
     /// The last failed device / app listing's error, logged once.
     listing_failed: Option<String>,
+    /// `time_suspended` when last checked (`woke`).
+    suspended: Duration,
     audio: Arc<AudioService>,
     shared: Arc<Shared>,
 }
@@ -856,8 +887,23 @@ impl Actor {
                     return self.graph.teardown();
                 }
             }
+            if woke(&mut self.suspended, time_suspended()) {
+                self.reopen_devices();
+            }
             self.shared.flush(false);
             self.publish();
+        }
+    }
+
+    /// After a system resume: the devices of a running graph are reopened
+    /// (`MixerGraph::reopen_devices`).
+    fn reopen_devices(&self) {
+        match &self.file {
+            Some(file) if file.enabled && !self.suppressed => {
+                info!("mixer: system resumed; reopening its devices");
+                self.graph.reopen_devices(&file.live);
+            }
+            _ => {}
         }
     }
 
@@ -1220,6 +1266,7 @@ mod tests {
             game_failed: None,
             latency: 256,
             listing_failed: None,
+            suspended: Duration::ZERO,
             audio: Arc::new(AudioService::new()),
             shared: Arc::new(Shared {
                 paths: paths.clone(),
@@ -1230,6 +1277,22 @@ mod tests {
                 sent: Mutex::default(),
             }),
         }
+    }
+
+    #[test]
+    fn a_suspend_of_a_second_or_more_counts_as_a_resume() {
+        let mut last = Duration::from_secs(10);
+        assert!(
+            !woke(&mut last, Duration::from_millis(10_400)),
+            "clock jitter"
+        );
+        assert!(woke(&mut last, Duration::from_secs(3_600)));
+        assert_eq!(last, Duration::from_secs(3_600));
+        assert!(
+            !woke(&mut last, Duration::from_secs(3_600)),
+            "once per resume"
+        );
+        assert!(time_suspended() < Duration::from_secs(365 * 24 * 3600));
     }
 
     /// After `MAX_CRASHES` in a row the engine stays down until an edit
