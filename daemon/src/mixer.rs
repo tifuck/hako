@@ -887,23 +887,15 @@ impl Actor {
                     return self.graph.teardown();
                 }
             }
-            if woke(&mut self.suspended, time_suspended()) {
-                self.reopen_devices();
+            if woke(&mut self.suspended, time_suspended())
+                && !self.suppressed
+                && self.file.as_ref().is_some_and(|file| file.enabled)
+            {
+                info!("mixer: system resumed; reopening devices as they return");
+                self.graph.on_resume();
             }
             self.shared.flush(false);
             self.publish();
-        }
-    }
-
-    /// After a system resume: the devices of a running graph are reopened
-    /// (`MixerGraph::reopen_devices`).
-    fn reopen_devices(&self) {
-        match &self.file {
-            Some(file) if file.enabled && !self.suppressed => {
-                info!("mixer: system resumed; reopening its devices");
-                self.graph.reopen_devices(&file.live);
-            }
-            _ => {}
         }
     }
 

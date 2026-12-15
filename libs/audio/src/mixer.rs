@@ -1211,6 +1211,62 @@ fn device_nodes(scene: &Scene) -> Vec<&str> {
     nodes
 }
 
+/// Nodes can disappear on sleep and return seconds after the actor wakes.
+/// Reopen each running instance once, including replacements with a new serial.
+struct Resume {
+    until: Instant,
+    reopened: HashSet<String>,
+}
+
+impl Resume {
+    fn new(now: Instant) -> Self {
+        Self {
+            until: now + Duration::from_secs(10),
+            reopened: HashSet::new(),
+        }
+    }
+
+    fn target(&self, node: &Node) -> Option<(String, Option<u32>)> {
+        let serial = serial(node)?;
+        if !node.running || self.reopened.contains(&serial) {
+            return None;
+        }
+        let mut cycle = None;
+        if node.media_class == "Audio/Source"
+            && node
+                .props
+                .get("alsa.components")
+                .is_some_and(|s| s == "USB0499:1703")
+            && node.format_rate? == 48_000
+        {
+            cycle = Some(node.requested_rate?).filter(|r| matches!(r, 0 | 48_000));
+        }
+        Some((serial, cycle))
+    }
+}
+
+/// A reset Yamaha MG-XU can deliver 44.1 kHz while negotiated at 48 kHz.
+/// A plain reopen keeps the mismatch. Make ALSA change rates, then restore
+/// the original request (including automatic), even on failure or timeout.
+fn cycle_mg_xu(engine: &Engine, id: u32, key: &str, original: u32) -> Result<()> {
+    let switch = |request, rate| -> Result<()> {
+        engine.suspend(id, key, Some(request))?;
+        let ready = engine.wait_for(Duration::from_secs(1), |graph| {
+            let node = graph
+                .node_instance(id, key)
+                .context("MG-XU disappeared during rate change")?;
+            Ok(node.running
+                && node.format_rate == Some(rate)
+                && node.requested_rate == Some(request))
+        })?;
+        anyhow::ensure!(ready, "MG-XU did not switch to {rate} Hz");
+        Ok(())
+    };
+    let switched = switch(44_100, 44_100);
+    switch(original, 48_000).context("restore MG-XU rate")?;
+    switched
+}
+
 /// `(Source::alsa_input, Source::capture_percent)`.
 type CardWant = (Option<String>, Option<u8>);
 
@@ -1511,6 +1567,7 @@ pub struct MixerGraph {
     /// Their node id and headroom before, by `object.serial`: given back
     /// when no source takes them any more and at teardown.
     headroom_before: HashMap<String, (u32, u32)>,
+    resume: Option<Resume>,
     /// Links that failed (`link_failed`), by ends: failures in a row and
     /// when the next try is due.
     link_failures: HashMap<(End, End), (u32, Instant)>,
@@ -1540,6 +1597,7 @@ impl MixerGraph {
             saved_apps,
             headroom: HashMap::new(),
             headroom_before: HashMap::new(),
+            resume: None,
             link_failures: HashMap::new(),
             problems: Vec::new(),
             running: false,
@@ -1593,22 +1651,35 @@ impl MixerGraph {
             .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
     }
 
-    /// Close the devices `scene` records from and plays to; PipeWire opens
-    /// them again at once. A USB reset on system resume can leave an open
-    /// stream's timing stale: every device following its clock then resyncs
-    /// several times a second (crackling) until it is reopened.
-    pub fn reopen_devices(&self, scene: &Scene) {
-        let Ok(engine) = engine() else {
+    /// After wake, let the regular heal reopen devices as they return.
+    pub fn on_resume(&mut self) {
+        self.resume = Some(Resume::new(Instant::now()));
+    }
+
+    fn sync_resume(&mut self, engine: &Engine, scene: &Scene) {
+        let Some(resume) = &mut self.resume else {
             return;
         };
-        let nodes: Vec<(u32, &str)> = engine.with_graph(|graph| {
-            device_nodes(scene)
-                .into_iter()
-                .filter_map(|name| Some((graph.node_id(name)?, name)))
-                .collect()
-        });
-        for (id, name) in nodes {
-            match engine.suspend(id) {
+        if Instant::now() >= resume.until {
+            self.resume = None;
+            return;
+        }
+        for name in device_nodes(scene) {
+            let target = engine.with_graph(|graph| {
+                let id = graph.node_id(name)?;
+                let (serial, rate) = resume.target(graph.nodes.get(&id)?)?;
+                Some((id, serial, rate))
+            });
+            let Some((id, serial, rate)) = target else {
+                continue;
+            };
+            let result = match rate {
+                Some(original) => cycle_mg_xu(engine, id, &serial, original),
+                None => engine.suspend(id, &serial, None),
+            };
+            resume.reopened.insert(serial);
+            match result {
+                Ok(()) if rate.is_some() => info!("mixer: {name} clock cycled after resume"),
                 Ok(()) => info!("mixer: {name} reopened"),
                 Err(e) => warn!("mixer: reopening {name}: {e:#}"),
             }
@@ -1749,6 +1820,7 @@ impl MixerGraph {
 
         self.sync_headroom(engine, scene, &mut problems);
         self.sync_links(engine, scene, &mut problems);
+        self.sync_resume(engine, scene);
         self.sync_apps(engine, scene, &mut problems);
         let wanted = wanted_cards(scene);
         let present: HashMap<String, (u32, String)> = engine.with_graph(|graph| {
@@ -2363,6 +2435,7 @@ impl MixerGraph {
     /// whatever comes next may reuse the names. Claimed cards get their
     /// input selection back.
     pub fn teardown(&mut self) {
+        self.resume = None;
         self.tearing_down = true;
         self.links.clear();
         self.link_failures.clear();
@@ -2488,6 +2561,42 @@ mod tests {
             description: String::new(),
         };
         assert_eq!(device_nodes(&scene), ["mic-a", "mic-b", "headset"]);
+    }
+
+    #[test]
+    fn resume_waits_for_a_running_device_and_its_rates_once_per_serial() {
+        let mut resume = Resume::new(Instant::now());
+        let mut node = Node {
+            media_class: "Audio/Source".into(),
+            props: HashMap::from([
+                ("object.serial".into(), "17".into()),
+                ("alsa.components".into(), "USB0499:1703".into()),
+            ]),
+            ..Node::default()
+        };
+        assert_eq!(resume.target(&node), None);
+        node.running = true;
+        assert_eq!(resume.target(&node), None);
+        node.format_rate = Some(48_000);
+        assert_eq!(resume.target(&node), None);
+        node.requested_rate = Some(0);
+        node.running = false;
+        assert_eq!(resume.target(&node), None);
+        node.running = true;
+        assert_eq!(resume.target(&node), Some(("17".into(), Some(0))));
+        resume.reopened.insert("17".into());
+        assert_eq!(resume.target(&node), None);
+        node.props.insert("object.serial".into(), "23".into());
+        node.requested_rate = Some(48_000);
+        assert_eq!(resume.target(&node), Some(("23".into(), Some(48_000))));
+        node.format_rate = Some(44_100);
+        assert_eq!(resume.target(&node), Some(("23".into(), None)));
+        node.format_rate = Some(48_000);
+        node.media_class = "Audio/Sink".into();
+        assert_eq!(resume.target(&node), Some(("23".into(), None)));
+        node.media_class = "Audio/Source".into();
+        node.props.remove("alsa.components");
+        assert_eq!(resume.target(&node), Some(("23".into(), None)));
     }
 
     fn defs(scene: &Scene) -> Vec<(StripKey, StripDef)> {
@@ -3576,6 +3685,7 @@ mod tests {
                     name: name.to_string(),
                     media_class: class.to_string(),
                     props,
+                    ..Node::default()
                 },
             );
             let (direction, prefix) = if class.ends_with("Sink") {
@@ -3891,6 +4001,7 @@ mod tests {
                 name: "mic-b".into(),
                 media_class: "Audio/Source".into(),
                 props: HashMap::new(),
+                ..Node::default()
             },
         );
         graph.ports.insert(
@@ -4005,6 +4116,7 @@ mod tests {
                 name: "headset".into(),
                 media_class: "Audio/Sink".into(),
                 props: HashMap::new(),
+                ..Node::default()
             },
         );
         graph.ports.insert(
@@ -4056,6 +4168,31 @@ mod tests {
     use crate::engine::engine;
     use std::io::Write as _;
     use std::process::{Command, Stdio};
+
+    #[test]
+    #[ignore = "briefly changes the clock on a running 48 kHz Yamaha MG-XU capture device"]
+    fn live_mg_xu_resume_restores_the_original_rate() {
+        let engine = engine().unwrap();
+        let resume = Resume::new(Instant::now());
+        let mut target = None;
+        engine
+            .wait_for(NODE_WAIT, |graph| {
+                target = graph.nodes.iter().find_map(|(&id, node)| {
+                    let (key, original) = resume.target(node)?;
+                    Some((id, key, original?))
+                });
+                Ok(target.is_some())
+            })
+            .unwrap();
+        let (id, key, original) = target.expect("no running 48 kHz MG-XU input");
+        cycle_mg_xu(engine, id, &key, original).unwrap();
+        engine.with_graph(|graph| {
+            let node = graph.node_instance(id, &key).unwrap();
+            assert!(node.running);
+            assert_eq!(node.format_rate, Some(48_000));
+            assert_eq!(node.requested_rate, Some(original));
+        });
+    }
 
     /// `pw-cli` holding null devices named `hako-test-mix-<pid>-*` (gone with
     /// it), or another test process; killed on drop.

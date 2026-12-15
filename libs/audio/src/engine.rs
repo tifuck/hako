@@ -23,6 +23,7 @@ use pw::{
     spa,
     types::ObjectType,
 };
+use spa::param::ParamType;
 use spa::pod::{serialize::PodSerializer, Object, Pod, Property, Value, ValueArray};
 use spa::utils::dict::DictRef;
 use std::cell::{Cell, RefCell};
@@ -62,6 +63,10 @@ pub enum Direction {
 pub struct Node {
     pub name: String,
     pub media_class: String,
+    pub running: bool,
+    /// ALSA capture: negotiated `Format` and requested `audio.rate` (0 = automatic).
+    pub format_rate: Option<u32>,
+    pub requested_rate: Option<u32>,
     /// Global props, then the bound node's full info props.
     pub props: HashMap<String, String>,
 }
@@ -101,6 +106,13 @@ pub struct Graph {
 }
 
 impl Graph {
+    /// PipeWire reuses global ids when devices come and go.
+    pub fn node_instance(&self, id: u32, serial: &str) -> Option<&Node> {
+        self.nodes
+            .get(&id)
+            .filter(|n| n.props.get("object.serial").map(String::as_str) == Some(serial))
+    }
+
     pub fn node_id(&self, name: &str) -> Option<u32> {
         self.nodes
             .iter()
@@ -197,6 +209,27 @@ impl Graph {
             .filter(|(_, l)| l.output_port == output_port && l.input_port == input_port)
             .map(|(&id, _)| id)
             .collect()
+    }
+
+    fn capture_param(&mut self, id: u32, kind: ParamType, pod: Option<&Pod>) {
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        match kind {
+            ParamType::Format => {
+                node.format_rate = pod.and_then(|pod| {
+                    let mut format = spa::param::audio::AudioInfoRaw::new();
+                    format.parse(pod).ok()?;
+                    Some(format.rate())
+                });
+            }
+            ParamType::Props => {
+                if let Some(rate) = pod.and_then(requested_rate) {
+                    node.requested_rate = Some(rate);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn merge_node(&mut self, id: u32, props: HashMap<String, String>) {
@@ -296,13 +329,34 @@ pub fn params_pod(params: &[(String, f32)]) -> Result<Vec<u8>> {
 /// beyond a cycle (PipeWire applies it when the node opens or its driver
 /// changes).
 pub fn headroom_pod(frames: u32) -> Result<Vec<u8>> {
+    alsa_int_pod("api.alsa.headroom", frames)
+}
+
+fn alsa_int_pod(key: &str, value: u32) -> Result<Vec<u8>> {
     props_pod(vec![Property::new(
         spa::sys::SPA_PROP_params,
         Value::Struct(vec![
-            Value::String("api.alsa.headroom".into()),
-            Value::Int(i32::try_from(frames)?),
+            Value::String(key.into()),
+            Value::Int(i32::try_from(value)?),
         ]),
     )])
+}
+
+/// The adapter emits more than one Props object. Only the ALSA one
+/// carries the rate to restore; it need not match the running format.
+fn requested_rate(pod: &Pod) -> Option<u32> {
+    let params = pod
+        .as_object()
+        .ok()?
+        .find_prop(spa::utils::Id(spa::sys::SPA_PROP_params))?;
+    let mut fields = params.value().as_struct().ok()?.fields();
+    while let Some(key) = fields.next() {
+        let value = fields.next()?;
+        if key.get_string_raw().ok()?? == c"audio.rate" {
+            return value.get_int().ok()?.try_into().ok();
+        }
+    }
+    None
 }
 
 fn props_pod(properties: Vec<Property>) -> Result<Vec<u8>> {
@@ -330,7 +384,7 @@ enum Request {
     SetDefaultSink(Option<String>, Reply),
     SetTarget(u32, Option<String>, Reply),
     SetProps(u32, Vec<u8>, Reply),
-    Suspend(u32, Reply),
+    Suspend(u32, String, Option<Vec<u8>>, Reply),
 }
 
 impl Request {
@@ -342,7 +396,7 @@ impl Request {
             | Request::SetDefaultSink(_, reply)
             | Request::SetTarget(_, _, reply)
             | Request::SetProps(_, _, reply)
-            | Request::Suspend(_, reply) => reply,
+            | Request::Suspend(_, _, _, reply) => reply,
         };
         let _ = reply.send(Err(message.to_string()));
     }
@@ -512,9 +566,11 @@ impl Engine {
             .map(drop)
     }
 
-    /// Suspend a node: a device closes, and opens again when next needed.
-    pub fn suspend(&self, node: u32) -> Result<()> {
-        self.request(|reply| Request::Suspend(node, reply))
+    /// Reopen a device, optionally requesting a different ALSA rate first.
+    /// A returning USB device can reuse another node's id, not its serial.
+    pub fn suspend(&self, node: u32, serial: &str, rate: Option<u32>) -> Result<()> {
+        let pod = rate.map(|r| alsa_int_pod("audio.rate", r)).transpose()?;
+        self.request(|reply| Request::Suspend(node, serial.into(), pod, reply))
             .map(drop)
     }
 }
@@ -681,15 +737,34 @@ impl Conn {
                             else {
                                 return;
                             };
+                            let rates = shared.clone();
                             let shared = shared.clone();
                             let listener = node
                                 .add_listener_local()
                                 .info(move |info| {
-                                    if let Some(props) = info.props() {
-                                        shared.update(|graph| graph.merge_node(id, dict(props)));
-                                    }
+                                    shared.update(|graph| {
+                                        if let Some(props) = info.props() {
+                                            graph.merge_node(id, dict(props));
+                                        }
+                                        if let Some(node) = graph.nodes.get_mut(&id) {
+                                            node.running = matches!(
+                                                info.state(),
+                                                pw::node::NodeState::Running
+                                            );
+                                        }
+                                    });
+                                })
+                                .param(move |_, kind, _, _, pod| {
+                                    rates.update(|graph| graph.capture_param(id, kind, pod));
                                 })
                                 .register();
+                            if props.get("media.class") == Some("Audio/Source")
+                                && props
+                                    .get("object.path")
+                                    .is_some_and(|p| p.starts_with("alsa:"))
+                            {
+                                node.subscribe_params(&[ParamType::Format, ParamType::Props]);
+                            }
                             on_global.borrow_mut().nodes.insert(id, (listener, node));
                         }
                         ObjectType::Port => {
@@ -908,17 +983,28 @@ impl Conn {
                     }
                 }
             }
-            Request::Suspend(node, reply) => match self.bound.borrow().nodes.get(&node) {
-                Some((_, proxy)) => {
-                    proxy.send_command(&spa::node::command::NodeCommand::new(
-                        spa::node::command::NodeCommandId::SUSPEND,
-                    ));
-                    self.reply_after_sync(proxy.upcast_ref().id(), reply);
-                }
-                None => {
+            Request::Suspend(node, serial, pod, reply) => {
+                let bound = self.bound.borrow();
+                let Some((_, proxy)) = bound
+                    .nodes
+                    .get(&node)
+                    .filter(|_| self.shared.lock().node_instance(node, &serial).is_some())
+                else {
                     let _ = reply.send(Err(format!("PipeWire node {node} is gone")));
+                    return;
+                };
+                if let Some(bytes) = pod {
+                    let Some(props) = Pod::from_bytes(&bytes) else {
+                        let _ = reply.send(Err("invalid rate Props pod".to_string()));
+                        return;
+                    };
+                    proxy.set_param(ParamType::Props, 0, props);
                 }
-            },
+                proxy.send_command(&spa::node::command::NodeCommand::new(
+                    spa::node::command::NodeCommandId::SUSPEND,
+                ));
+                self.reply_after_sync(proxy.upcast_ref().id(), reply);
+            }
         }
     }
 
@@ -1193,6 +1279,16 @@ mod tests {
         // "unknown resource" (ENOENT) on the core, or any error of another object.
         assert!(!connection_lost(pw::core::PW_ID_CORE, -2));
         assert!(!connection_lost(7, -EPIPE));
+    }
+
+    #[test]
+    fn requested_capture_rate_keeps_automatic_distinct_from_missing() {
+        for rate in [0, 44_100, 48_000] {
+            let bytes = alsa_int_pod("audio.rate", rate).unwrap();
+            assert_eq!(requested_rate(Pod::from_bytes(&bytes).unwrap()), Some(rate));
+        }
+        let bytes = headroom_pod(256).unwrap();
+        assert_eq!(requested_rate(Pod::from_bytes(&bytes).unwrap()), None);
     }
 
     #[test]
