@@ -362,7 +362,7 @@ pub fn detect_layout() -> String {
 /// Run `cmd` with `input` on stdin, killed after `wait`. `capture`: read
 /// stdout / stderr (off for tools that fork a server holding them, such as
 /// `wl-copy`).
-pub(super) fn run_timeout(
+pub(crate) fn run_timeout(
     cmd: &mut Command,
     input: Option<&[u8]>,
     capture: bool,

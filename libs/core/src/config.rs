@@ -46,6 +46,9 @@ pub struct AppConfig {
     /// Audio latency preset (`crate::AUDIO_LATENCIES`).
     #[serde(default = "default_audio_latency")]
     pub audio_latency: String,
+    /// The GNOME top bar capsule (`[topbar]`).
+    #[serde(default)]
+    pub topbar: crate::topbar::TopbarSettings,
     /// Keys this version does not know (a newer one's, a hand edit): kept
     /// when the file is rewritten.
     #[serde(flatten)]
@@ -65,6 +68,7 @@ impl Default for AppConfig {
             theme: String::new(),
             check_updates: true,
             audio_latency: default_audio_latency(),
+            topbar: crate::topbar::TopbarSettings::default(),
             extra: toml::Table::new(),
         }
     }

@@ -12,7 +12,7 @@
 mod download;
 mod engine;
 mod history;
-mod output;
+pub(crate) mod output;
 mod sounds;
 
 use crate::drivers::EventTx;

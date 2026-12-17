@@ -259,6 +259,15 @@ Voice is off until you turn it on; models download only when you ask.
 `hako voice toggle` (or `start` / `stop` / `cancel`) controls it from desktop
 shortcuts and scripts.
 
+### A top bar for GNOME
+
+**Desktop → Top bar** puts CPU, RAM and GPU rings around the GNOME clock.
+Click them for the last 5 minutes, network speed and disk use. Pick one of
+seven themes, choose which rings show, and optionally add your Claude, Grok,
+ChatGPT and OpenRouter plan usage (read with the logins already on your
+computer). It needs GNOME Shell 48 to 50; on other desktops the page says so.
+The first time you turn it on, GNOME may ask you to log out and back in once.
+
 ### Make it yours
 
 <img src="docs/screenshots/themes.png" alt="The same page in the Onyx, Graphite, Synthwave and Daylight themes" width="100%">

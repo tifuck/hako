@@ -612,6 +612,9 @@ pub struct AppSettings {
     /// `node.latency` preset of hako's audio nodes: an [`AUDIO_LATENCIES`] name.
     #[serde(default = "default_audio_latency")]
     pub audio_latency: String,
+    /// The GNOME top bar capsule (`crate::topbar`).
+    #[serde(default)]
+    pub topbar: crate::topbar::TopbarSettings,
 }
 
 fn default_true() -> bool {
@@ -645,6 +648,7 @@ impl Default for AppSettings {
             theme: String::new(),
             check_updates: true,
             audio_latency: default_audio_latency(),
+            topbar: crate::topbar::TopbarSettings::default(),
         }
     }
 }

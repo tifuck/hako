@@ -9,6 +9,7 @@ mod jarvis;
 mod mixer;
 mod net;
 mod remap;
+mod topbar;
 mod voice;
 mod worker;
 

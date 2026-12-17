@@ -1,0 +1,208 @@
+/* hako top bar: one capsule around the clock and a sheet below it.
+   hakod writes this file with the theme's colours in place of each slot
+   (the hako_core::topbar::TopbarPalette field names between at signs).
+   Backgrounds stay opaque: St has no
+   backdrop blur, so translucency shows windows through text. */
+
+/* ---- capsule ---- */
+
+.isl-capsule {
+    margin: 3px 0;
+    padding: 0 3px;
+    border: 1px solid @border@;
+    border-radius: 99px;
+    background-color: @bg@;
+}
+
+.isl-capsule.isl-open {
+    border-color: @border_open@;
+}
+
+.isl-capsule .panel-button {
+    margin: 0;
+}
+
+#panel .isl-capsule .panel-button {
+    color: @text@;
+}
+
+.isl-part {
+    padding: 0 8px;
+    border-radius: 99px;
+}
+
+.isl-part:hover,
+.isl-part:focus {
+    background-color: @hover@;
+}
+
+.isl-part-box {
+    spacing: 10px;
+}
+
+.isl-metric {
+    spacing: 4px;
+}
+
+.isl-metric-value {
+    color: @value@;
+    font-family: "Ubuntu Sans Mono", monospace;
+    font-size: 0.85em;
+    font-weight: 600;
+}
+
+.isl-metric-openrouter {
+    color: #a78bfa;
+}
+
+/* ---- sheet ---- */
+
+.isl-sheet .popup-menu-content {
+    padding: 18px;
+    border: 1px solid @border@;
+    border-radius: 20px;
+    background-color: @bg@;
+}
+
+.isl-sheet-item,
+.isl-sheet-item:hover,
+.isl-sheet-item:active {
+    padding: 0;
+    spacing: 0;
+    background-color: transparent;
+}
+
+.isl-sheet-grid {
+    spacing: 26px;
+}
+
+.isl-col {
+    spacing: 8px;
+}
+
+.isl-col-system { width: 220px; }
+.isl-col-usage { width: 236px; }
+
+.isl-col-head {
+    spacing: 8px;
+    min-height: 26px;
+}
+
+.isl-col-title {
+    color: @muted@;
+    font-size: 0.85em;
+    font-weight: 600;
+}
+
+.isl-big-rings {
+    spacing: 18px;
+    padding: 2px 0 4px;
+}
+
+.isl-big-ring {
+    spacing: 4px;
+}
+
+.isl-ring-value {
+    color: @text@;
+    font-family: "Ubuntu Sans Mono", monospace;
+    font-size: 0.9em;
+    font-weight: 600;
+}
+
+.isl-ring-value-small {
+    font-size: 0.75em;
+}
+
+.isl-caption {
+    color: @muted@;
+    font-size: 0.78em;
+}
+
+.isl-line {
+    color: @value@;
+    font-size: 0.85em;
+}
+
+.isl-row {
+    spacing: 8px;
+    margin-top: 6px;
+}
+
+.isl-row-name {
+    color: @muted@;
+    font-size: 0.82em;
+}
+
+.isl-row-value {
+    color: @value@;
+    font-family: "Ubuntu Sans Mono", monospace;
+    font-size: 0.82em;
+}
+
+.isl-track {
+    height: 4px;
+    border-radius: 99px;
+    background-color: @border@;
+}
+
+.isl-fill {
+    height: 4px;
+    border-radius: 99px;
+}
+
+.isl-fill-disk {
+    background-color: @disk@;
+}
+
+.isl-plan {
+    spacing: 12px;
+    padding: 4px 0 6px;
+}
+
+.isl-plan-text {
+    spacing: 2px;
+}
+
+.isl-plan-head {
+    spacing: 8px;
+}
+
+.isl-plan-name {
+    color: @text@;
+    font-weight: bold;
+}
+
+.isl-plan-line {
+    color: @sub@;
+    font-size: 0.8em;
+}
+
+.isl-plan-line-warn {
+    color: @warn@;
+}
+
+.isl-chip {
+    padding: 1px 8px;
+    border-radius: 99px;
+    color: @sub@;
+    background-color: @raised@;
+    font-size: 0.75em;
+}
+
+.isl-note {
+    color: @faint@;
+    font-size: 0.78em;
+}
+
+.isl-icon-btn {
+    padding: 5px;
+    border-radius: 99px;
+    color: @muted@;
+}
+
+.isl-icon-btn:hover,
+.isl-icon-btn:focus {
+    color: @text@;
+    background-color: @hover@;
+}

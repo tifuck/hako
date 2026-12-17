@@ -22,6 +22,7 @@ pub mod hotkeys;
 pub mod mixer;
 pub mod net;
 pub mod theme;
+pub mod topbar;
 pub mod voice;
 pub mod widgets;
 
@@ -55,8 +56,8 @@ pub enum UiCommand {
     /// fields `after` changes from `before` are sent, so a change another
     /// window made meanwhile is kept.
     SetConfig {
-        before: AppSettings,
-        after: AppSettings,
+        before: Box<AppSettings>,
+        after: Box<AppSettings>,
     },
     /// Ask the client to open a path in the file manager.
     OpenPath(String),
@@ -134,6 +135,9 @@ pub struct HakoAppUi {
     /// never together with `show_mixer` or `show_net`).
     pub show_voice: bool,
     pub voice: voice::VoiceUi,
+    /// Top bar page active instead of a device page (settings still win;
+    /// never together with the other pages).
+    pub show_topbar: bool,
     /// App-wide hotkeys, shown on the Voice page and device Bindings pages.
     pub hotkeys: hotkeys::HotkeysUi,
     /// Newer release found by the client's update check.
@@ -168,6 +172,7 @@ impl Default for HakoAppUi {
             net: net::NetUi::default(),
             show_voice: false,
             voice: voice::VoiceUi::default(),
+            show_topbar: false,
             hotkeys: hotkeys::HotkeysUi::default(),
             update: None,
             pending: false,
@@ -235,6 +240,11 @@ impl HakoAppUi {
                         if self.show_net {
                             widgets::page_transition(ui, "net");
                             ui.add_enabled_ui(online, |ui| self.net_page(ui, out));
+                            return;
+                        }
+                        if self.show_topbar {
+                            widgets::page_transition(ui, "topbar");
+                            ui.add_enabled_ui(online, |ui| self.topbar_page(ui, out));
                             return;
                         }
                         if self.show_voice {
@@ -475,6 +485,7 @@ impl HakoAppUi {
                         && !self.show_mixer
                         && !self.show_net
                         && !self.show_voice
+                        && !self.show_topbar
                         && self.selected.as_ref() == Some(&d.id);
                     let resp = rail_entry(ui, d, selected);
                     if selected {
@@ -486,6 +497,7 @@ impl HakoAppUi {
                         self.show_mixer = false;
                         self.show_net = false;
                         self.show_voice = false;
+                        self.show_topbar = false;
                     }
                 }
 
@@ -505,6 +517,7 @@ impl HakoAppUi {
                     self.show_mixer = true;
                     self.show_net = false;
                     self.show_voice = false;
+                    self.show_topbar = false;
                     self.show_settings = false;
                 }
                 let selected = self.show_net && !self.show_settings;
@@ -520,6 +533,7 @@ impl HakoAppUi {
                     self.show_net = true;
                     self.show_mixer = false;
                     self.show_voice = false;
+                    self.show_topbar = false;
                     self.show_settings = false;
                 }
                 let selected = self.show_voice && !self.show_settings;
@@ -536,6 +550,24 @@ impl HakoAppUi {
                     self.show_voice = true;
                     self.show_mixer = false;
                     self.show_net = false;
+                    self.show_topbar = false;
+                    self.show_settings = false;
+                }
+
+                ui.add_space(theme::SPACE_LG);
+                ui.label(theme::eyebrow("Desktop"));
+                ui.add_space(theme::SPACE_SM);
+                let selected = self.show_topbar && !self.show_settings;
+                let (status, dot) = self.topbar_rail_status();
+                let resp = rail_item(ui, selected, "Top bar", &status, dot, topbar::icon_topbar);
+                if selected {
+                    target = Some(resp.rect);
+                }
+                if resp.clicked() {
+                    self.show_topbar = true;
+                    self.show_mixer = false;
+                    self.show_net = false;
+                    self.show_voice = false;
                     self.show_settings = false;
                 }
                 if let Some(r) = target {
@@ -566,6 +598,7 @@ impl HakoAppUi {
         self.show_voice = false;
         self.show_mixer = false;
         self.show_net = false;
+        self.show_topbar = false;
         let now = ctx.input(|i| i.time);
         ctx.data_mut(|m| {
             m.insert_temp(egui::Id::new("tab"), Tab::Bindings);
@@ -976,8 +1009,8 @@ impl HakoAppUi {
         if have && draft != before {
             self.settings = Some(draft.clone());
             out.push(UiCommand::SetConfig {
-                before,
-                after: draft,
+                before: Box::new(before),
+                after: Box::new(draft),
             });
         }
 

@@ -183,6 +183,7 @@ fn sample_state() -> HubState {
             capturing: Some(CaptureRole::Record),
             ..Default::default()
         }],
+        topbar: None,
     }
 }
 
@@ -3565,4 +3566,66 @@ fn snapshot_voice() {
         },
         |_| {},
     );
+}
+
+// ── Top bar ──────────────────────────────────────────────────────
+
+fn topbar_app(status: hako_core::topbar::TopbarStatus) -> HakoAppUi {
+    HakoAppUi {
+        state: Some(HubState {
+            topbar: Some(status),
+            ..sample_state()
+        }),
+        settings: Some(AppSettings::default()),
+        show_topbar: true,
+        daemon_error: None,
+        ..Default::default()
+    }
+}
+
+fn sent_topbar(h: &mut Driven) -> hako_core::topbar::TopbarSettings {
+    match sent(h).as_slice() {
+        [UiCommand::SetConfig { after, .. }] => after.topbar.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn topbar_turns_on_and_takes_a_theme() {
+    let mut h = drive(topbar_app(Default::default()));
+    click(&mut h, "Show the top bar");
+    assert!(sent_topbar(&mut h).enabled);
+    click(&mut h, "Nord");
+    let s = sent_topbar(&mut h);
+    assert_eq!(s.theme, "nord");
+    assert!(s.enabled, "the earlier edit is kept");
+}
+
+#[test]
+fn topbar_explains_an_unsupported_desktop() {
+    let why = "Needs GNOME Shell; this desktop is KDE.";
+    let mut h = drive(topbar_app(hako_core::topbar::TopbarStatus {
+        unsupported: Some(why.into()),
+        ..Default::default()
+    }));
+    assert!(shown(&h, why));
+    assert!(!shown(&h, "Nord"));
+    use egui_kittest::kittest::Queryable;
+    h.get_by_label("Show the top bar").click();
+    h.run_steps(4);
+    assert!(sent(&mut h).is_empty());
+}
+
+#[test]
+#[ignore = "needs a GPU (wgpu)"]
+fn snapshot_topbar() {
+    let mut app = topbar_app(hako_core::topbar::TopbarStatus {
+        state: hako_core::topbar::TopbarState::Active,
+        ..Default::default()
+    });
+    if let Some(s) = &mut app.settings {
+        s.topbar.enabled = true;
+        s.topbar.theme = "nord".into();
+    }
+    shoot_app("topbar", [1180.0, 980.0], app, |_| {}, |_| {});
 }

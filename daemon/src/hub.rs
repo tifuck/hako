@@ -7,6 +7,7 @@ use crate::jarvis::{HubReq, HubRx};
 use crate::mixer::{MixerService, PatchError};
 use crate::net::NetService;
 use crate::remap::RemapEngine;
+use crate::topbar::TopbarService;
 use crate::voice::VoiceService;
 use crate::worker::{self, DeviceHandle, Refused};
 use anyhow::{Context, Result};
@@ -73,6 +74,8 @@ pub struct DaemonHub {
     pub hotkeys: Arc<HotkeyService>,
     /// Dictation (`voice.toml`, own thread).
     pub voice: Arc<VoiceService>,
+    /// The GNOME top bar extension (own thread).
+    pub topbar: TopbarService,
     /// Never held across an await or device I/O (workers own the devices).
     devices: std::sync::Mutex<HashMap<String, DeviceHandle>>,
     events: EventTx,
@@ -145,8 +148,10 @@ impl DaemonHub {
             jarvis_tx,
         ));
         hotkeys.on_trigger(voice.trigger_sink());
+        let topbar = TopbarService::start(cfg.map(|c| c.topbar).unwrap_or_default());
         Self {
             voice,
+            topbar,
             paths,
             audio,
             meters: MeterService::new(),
@@ -524,6 +529,7 @@ impl DaemonHub {
             theme: cfg.theme.clone(),
             check_updates: cfg.check_updates,
             audio_latency: cfg.audio_latency.clone(),
+            topbar: cfg.topbar.clone(),
         }
     }
 
@@ -532,7 +538,7 @@ impl DaemonHub {
     /// partial changes at once keep each other's fields. The legacy line-in
     /// fields are stored as given (older UIs send them).
     fn set_config(&self, params: serde_json::Value) -> Result<AppSettings> {
-        let (cfg, ()) = update_app_config(&self.paths, |cfg| {
+        let (cfg, topbar_changed) = update_app_config(&self.paths, |cfg| {
             let s = serde_json::from_value::<AppSettings>(overlay(&self.app_settings(cfg), params))
                 .map_err(|e| Refused::new("invalid_value", format!("{e:#}")))?;
             validate_settings(&s).map_err(|e| Refused::new("invalid_value", e))?;
@@ -546,8 +552,13 @@ impl DaemonHub {
             cfg.theme = s.theme;
             cfg.check_updates = s.check_updates;
             cfg.audio_latency = s.audio_latency;
-            Ok(())
+            let topbar_changed = cfg.topbar != s.topbar;
+            cfg.topbar = s.topbar;
+            Ok(topbar_changed)
         })?;
+        if topbar_changed {
+            self.topbar.apply(cfg.topbar.clone());
+        }
         // Each applied even when another fails.
         let latency = latency_samples(Some(&cfg));
         self.mixer.set_latency(latency);
@@ -619,6 +630,7 @@ impl DaemonHub {
             audio,
             remaps: self.remap.snapshots(),
             devices,
+            topbar: Some(self.topbar.status()),
         }
     }
 
@@ -1439,6 +1451,7 @@ fn overlay(current: &AppSettings, request: serde_json::Value) -> serde_json::Val
 /// Settings checks that are the caller's fault (`invalid_value`).
 fn validate_settings(s: &AppSettings) -> Result<(), String> {
     s.aux_effects.validate()?;
+    hako_core::topbar::validate(&s.topbar)?;
     if !s.log_level.is_empty() && !LOG_LEVELS.contains(&s.log_level.as_str()) {
         return Err(format!(
             "log level must be one of {}",
@@ -1800,6 +1813,7 @@ pub(crate) mod tests {
                 Arc::default(),
                 tokio::sync::mpsc::unbounded_channel().0,
             )),
+            topbar: TopbarService::idle(),
             audio,
             meters: MeterService::new(),
             devices: Default::default(),

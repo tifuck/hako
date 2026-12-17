@@ -115,6 +115,9 @@ pub struct HubState {
     /// Host-side button remaps, keyed by device in `remaps.device_id`.
     #[serde(default)]
     pub remaps: Vec<DeviceRemaps>,
+    /// The GNOME top bar extension; `None` from a hakod without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topbar: Option<crate::topbar::TopbarStatus>,
 }
 
 #[cfg(test)]

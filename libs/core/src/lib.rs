@@ -12,6 +12,7 @@ pub mod net;
 pub mod protocol;
 pub mod remap;
 pub mod socket;
+pub mod topbar;
 pub mod voice;
 
 pub use catalog::*;
