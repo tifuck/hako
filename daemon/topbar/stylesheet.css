@@ -51,8 +51,32 @@
     font-weight: 600;
 }
 
-.isl-metric-openrouter {
-    color: #a78bfa;
+/* Meters: the number over a short level bar. */
+.isl-metric-stacked {
+    spacing: 2px;
+}
+
+.isl-metric-stacked .isl-metric-value {
+    font-size: 0.8em;
+}
+
+/* Ticker: the clock leads, readings follow as name and number. */
+.isl-layout-ticker .isl-part-box {
+    spacing: 12px;
+}
+
+.isl-metric-name {
+    font-size: 0.78em;
+    font-weight: bold;
+}
+
+/* Pillars: level columns only, packed tight. */
+.isl-layout-pillars .isl-part {
+    padding: 0 10px;
+}
+
+.isl-layout-pillars .isl-part-box {
+    spacing: 4px;
 }
 
 /* ---- sheet ---- */
@@ -110,18 +134,30 @@
     font-weight: 600;
 }
 
-.isl-ring-value-small {
-    font-size: 0.75em;
-}
-
 .isl-caption {
     color: @muted@;
     font-size: 0.78em;
 }
 
 .isl-line {
+    spacing: 4px;
+}
+
+.isl-detail {
+    color: @sub@;
+    font-size: 0.8em;
+}
+
+.isl-layout-island .isl-detail {
     color: @value@;
     font-size: 0.85em;
+}
+
+.isl-layout-island .isl-detail.isl-mono,
+.isl-mono {
+    color: @value@;
+    font-family: "Ubuntu Sans Mono", monospace;
+    font-size: 0.82em;
 }
 
 .isl-row {
@@ -193,6 +229,116 @@
 .isl-note {
     color: @faint@;
     font-size: 0.78em;
+}
+
+/* ---- Meters sheet: one column of labelled bars ---- */
+
+.isl-col-list {
+    width: 300px;
+    spacing: 6px;
+}
+
+.isl-list-usage {
+    margin-top: 14px;
+}
+
+.isl-meter {
+    spacing: 5px;
+    padding-bottom: 4px;
+}
+
+.isl-meter-head {
+    spacing: 10px;
+}
+
+.isl-meter-name {
+    color: @text@;
+    font-size: 0.88em;
+    font-weight: 600;
+}
+
+.isl-meter-value {
+    color: @value@;
+    font-family: "Ubuntu Sans Mono", monospace;
+    font-size: 0.88em;
+    font-weight: 600;
+}
+
+/* ---- Ticker sheet: a table, one line per reading ---- */
+
+.isl-table {
+    width: 470px;
+    spacing: 9px;
+}
+
+.isl-table-head {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid @border@;
+}
+
+.isl-trow {
+    spacing: 12px;
+}
+
+.isl-tname {
+    width: 52px;
+    font-size: 0.8em;
+    font-weight: bold;
+}
+
+.isl-tvalue {
+    width: 40px;
+    color: @value@;
+    font-family: "Ubuntu Sans Mono", monospace;
+    font-size: 0.85em;
+    font-weight: 600;
+    text-align: right;
+}
+
+.isl-tdetail {
+    spacing: 1px;
+}
+
+.isl-tdetail .isl-row-value {
+    font-size: 0.8em;
+}
+
+/* ---- Pillars sheet: a board of large numbers ---- */
+
+.isl-board {
+    width: 432px;
+    spacing: 8px;
+}
+
+.isl-board-row {
+    spacing: 16px;
+    padding-bottom: 6px;
+}
+
+.isl-cell {
+    spacing: 3px;
+}
+
+.isl-cell-head {
+    spacing: 6px;
+}
+
+.isl-cell-name {
+    color: @muted@;
+    font-size: 0.8em;
+    font-weight: 600;
+}
+
+.isl-big {
+    font-family: "Ubuntu Sans Mono", monospace;
+    font-size: 1.9em;
+    font-weight: 300;
+}
+
+.isl-cell .isl-detail,
+.isl-board .isl-plan-line {
+    font-size: 0.75em;
 }
 
 .isl-icon-btn {

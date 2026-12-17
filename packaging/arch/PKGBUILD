@@ -2,7 +2,7 @@
 # scripts/publish.sh sets pkgver and the checksum from each release's signed
 # SHA256SUMS; copy the file to the AUR repo after a release.
 pkgname=hako-bin
-pkgver=0.2.25
+pkgver=0.2.26
 pkgrel=1
 pkgdesc='Control panel for gaming keyboards, mice and headsets'
 arch=('x86_64')
@@ -22,7 +22,7 @@ conflicts=('hako')
 install=hako.install
 _dir="hako-${pkgver}-x86_64-linux"
 source=("${url}/releases/download/v${pkgver}/${_dir}.tar.gz")
-sha256sums=('39b6e93e8e7a384f45e79842a41bb64ed53e2ad5474f414d598bafc14aa6a316')
+sha256sums=('a40abd9ca9f88bc5c44e71f4e091c6fd291c0d5fc0c9569b01db3fd33e411825')
 
 package() {
   cd "$_dir"

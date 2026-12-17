@@ -5,11 +5,14 @@
 //! it stays up when hakod stops; a hakod start rewrites changed files and
 //! reloads it.
 
+mod conflicts;
+
 use crate::voice::output::run_timeout;
 use anyhow::{bail, Context, Result};
 use hako_core::topbar::{
-    theme, TopbarPalette, TopbarSettings, TopbarState, TopbarStatus, SHELL_VERSIONS, UUID,
+    colors, layout, TopbarConflict, TopbarSettings, TopbarState, TopbarStatus, SHELL_VERSIONS, UUID,
 };
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{mpsc, Arc, Mutex};
@@ -25,21 +28,29 @@ const SOURCES: [(&str, &str); 5] = [
         include_str!("../topbar/fetch-ai-usage.sh"),
     ),
     (
-        "fetch-codex-usage.py",
-        include_str!("../topbar/fetch-codex-usage.py"),
+        "fetch-cli-usage.py",
+        include_str!("../topbar/fetch-cli-usage.py"),
     ),
 ];
 const STYLESHEET: &str = include_str!("../topbar/stylesheet.css");
 const COMMAND_WAIT: Duration = Duration::from_secs(10);
-/// How often a `NeedsLogin` state is checked again (GNOME may not have
-/// been on the bus yet when hakod started).
+/// Recheck pending logins and failed scans: GNOME may not have been on
+/// the bus yet when hakod started.
 const RECHECK: Duration = Duration::from_secs(30);
 
 /// Applies settings on its own thread (GNOME calls can take seconds) and
 /// publishes what it found for `GetState`.
 pub struct TopbarService {
     status: Arc<Mutex<TopbarStatus>>,
-    tx: Option<mpsc::Sender<TopbarSettings>>,
+    tx: Option<mpsc::Sender<Request>>,
+}
+
+enum Request {
+    Apply(TopbarSettings),
+    Check {
+        disable: Option<String>,
+        reply: mpsc::Sender<Result<Vec<TopbarConflict>>>,
+    },
 }
 
 impl TopbarService {
@@ -75,37 +86,62 @@ impl TopbarService {
 
     pub fn apply(&self, settings: TopbarSettings) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(settings);
+            let _ = tx.send(Request::Apply(settings));
         }
+    }
+
+    /// Serialized with installs/reloads; callers must not hold the config lock.
+    pub fn check(&self, disable: Option<String>) -> Result<Vec<TopbarConflict>> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .as_ref()
+            .context("Top bar is unavailable")?
+            .send(Request::Check { disable, reply })
+            .context("Top bar stopped")?;
+        rx.recv().context("Top bar stopped")?
     }
 }
 
-fn run(rx: &mpsc::Receiver<TopbarSettings>, status: &Mutex<TopbarStatus>, initial: TopbarSettings) {
-    let unsupported = support().err();
-    let mut current = initial;
-    // Off at start: leave GNOME alone (the user may run it by hand).
+fn run(rx: &mpsc::Receiver<Request>, status: &Mutex<TopbarStatus>, mut current: TopbarSettings) {
+    let mut snapshot = TopbarStatus {
+        unsupported: support().err(),
+        ..Default::default()
+    };
+    // Off at start: leave GNOME alone until the page opens.
     let mut pending = current.enabled;
-    publish(status, unsupported.clone(), TopbarState::Off);
     loop {
-        if pending {
-            let state = match (&unsupported, extension_dir()) {
-                (Some(_), _) => TopbarState::Off,
-                (None, Some(dir)) => apply(&dir, &current),
-                (None, None) => TopbarState::Problem("HOME is not set".into()),
-            };
-            publish(status, unsupported.clone(), state);
+        if pending && snapshot.unsupported.is_none() {
+            // Also guard startup, a pending first login and a change between
+            // the UI's check and installation. No check can block turning off.
+            if !current.enabled || scan(&mut snapshot).is_ok_and(|list| list.is_empty()) {
+                snapshot.state = match extension_dir() {
+                    Some(dir) => apply(&dir, &current),
+                    None => TopbarState::Problem("HOME is not set".into()),
+                };
+            }
         }
-        let waiting = matches!(lock_state(status), TopbarState::NeedsLogin);
-        let next = if waiting {
+        *status.lock().unwrap() = snapshot.clone();
+        let next = if current.enabled
+            && (snapshot.state == TopbarState::NeedsLogin || snapshot.check_error.is_some())
+        {
             rx.recv_timeout(RECHECK)
         } else {
             rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
         };
         match next {
-            // Only the newest of a burst of edits matters.
-            Ok(s) => {
-                current = rx.try_iter().last().unwrap_or(s);
+            Ok(Request::Apply(settings)) => {
+                current = settings;
                 pending = true;
+            }
+            Ok(Request::Check { disable, reply }) => {
+                let blocked = !snapshot.conflicts.is_empty() || snapshot.check_error.is_some();
+                let result = check(&mut snapshot, disable.as_deref());
+                pending = current.enabled
+                    && blocked
+                    && snapshot.check_error.is_none()
+                    && snapshot.conflicts.is_empty();
+                *status.lock().unwrap() = snapshot.clone();
+                let _ = reply.send(result);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => pending = true,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -113,14 +149,30 @@ fn run(rx: &mpsc::Receiver<TopbarSettings>, status: &Mutex<TopbarStatus>, initia
     }
 }
 
-fn lock_state(status: &Mutex<TopbarStatus>) -> TopbarState {
-    status.lock().map(|s| s.state.clone()).unwrap_or_default()
+fn scan(status: &mut TopbarStatus) -> Result<Vec<TopbarConflict>> {
+    let result = conflicts::scan().context("Could not check GNOME extensions");
+    status.check_error = result.as_ref().err().map(|e| format!("{e:#}"));
+    if let Ok(list) = &result {
+        status.conflicts.clone_from(list);
+    }
+    result
 }
 
-fn publish(status: &Mutex<TopbarStatus>, unsupported: Option<String>, state: TopbarState) {
-    if let Ok(mut s) = status.lock() {
-        *s = TopbarStatus { unsupported, state };
+fn check(status: &mut TopbarStatus, disable: Option<&str>) -> Result<Vec<TopbarConflict>> {
+    if let Some(reason) = &status.unsupported {
+        bail!("{reason}");
     }
+    let Some(uuid) = disable else {
+        return scan(status);
+    };
+    let shown = status.conflicts.clone();
+    let current = scan(status)?;
+    conflicts::disable(uuid, &shown, &current)?;
+    let remaining = scan(status)?;
+    if remaining.iter().any(|c| c.uuid == uuid) {
+        bail!("GNOME still lists {uuid} as enabled. Check again in Extensions.");
+    }
+    Ok(remaining)
 }
 
 /// `Err(why)` when this session cannot run the extension.
@@ -159,20 +211,59 @@ fn shell_major(version: &str) -> Option<u32> {
     number.split('.').next()?.parse().ok()
 }
 
-/// `$XDG_DATA_HOME/gnome-shell/extensions/<UUID>`.
-fn extension_dir() -> Option<PathBuf> {
+/// `$XDG_DATA_HOME/gnome-shell/extensions`.
+fn extensions_root() -> Option<PathBuf> {
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
-    Some(data.join("gnome-shell/extensions").join(UUID))
+    Some(data.join("gnome-shell/extensions"))
+}
+
+fn extension_dir() -> Option<PathBuf> {
+    Some(extensions_root()?.join(UUID))
+}
+
+/// Hako's UUID is not proof of ownership. In particular, `write_atomic`
+/// follows a dotfile symlink and would edit the linked project.
+fn check_destination(dir: &Path) -> Result<()> {
+    if dir.is_symlink() {
+        bail!(
+            "{} is a link. Move it before enabling hako's top bar.",
+            dir.display()
+        );
+    }
+    if !dir.try_exists()? || std::fs::read_dir(dir)?.next().is_none() {
+        return Ok(());
+    }
+    let files = SOURCES.iter().map(|(name, _)| *name).chain([
+        "metadata.json",
+        "stylesheet.css",
+        "settings.json",
+    ]);
+    for name in files {
+        if dir.join(name).is_symlink() {
+            bail!("Refusing to replace the link {}", dir.join(name).display());
+        }
+    }
+    let meta = conflicts::small_file(&dir.join("metadata.json"))
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    if !meta.is_some_and(|m| m["uuid"] == UUID && m["name"] == "hako top bar") {
+        bail!(
+            "{} is not a hako installation. Move it before enabling the top bar.",
+            dir.display()
+        );
+    }
+    Ok(())
 }
 
 fn apply(dir: &Path, s: &TopbarSettings) -> TopbarState {
     let result = if s.enabled {
         turn_on(dir, s)
     } else {
-        turn_off().map(|()| TopbarState::Off)
+        check_destination(dir)
+            .and_then(|()| turn_off())
+            .map(|()| TopbarState::Off)
     };
     result.unwrap_or_else(|e| {
         warn!("top bar: {e:#}");
@@ -185,7 +276,7 @@ fn turn_on(dir: &Path, s: &TopbarSettings) -> Result<TopbarState> {
     let Some(state) = shell_state()? else {
         // GNOME on Wayland sees a new extension only at the next login; it
         // starts then if it is in `enabled-extensions`.
-        set_listed(true)?;
+        set_listed(UUID, true)?;
         return Ok(TopbarState::NeedsLogin);
     };
     if changed && state == "ACTIVE" {
@@ -215,12 +306,13 @@ fn turn_off() -> Result<()> {
     match shell_state()? {
         Some(_) => extensions(&["disable", UUID]).map(drop),
         // Not loaded this session: keep it from starting at the next login.
-        None => set_listed(false),
+        None => set_listed(UUID, false),
     }
 }
 
 /// Write every file whose content differs; true when one did.
 fn install(dir: &Path, s: &TopbarSettings) -> Result<bool> {
+    check_destination(dir)?;
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let mut changed = false;
     for (name, text) in render(s) {
@@ -241,11 +333,11 @@ fn install(dir: &Path, s: &TopbarSettings) -> Result<bool> {
 
 /// Every file of the extension for these settings.
 fn render(s: &TopbarSettings) -> Vec<(&'static str, String)> {
-    let palette = &theme(&s.theme).palette;
+    let colors = colors(s);
     let mut files: Vec<_> = SOURCES.iter().map(|&(n, t)| (n, t.to_string())).collect();
-    files.push(("metadata.json", metadata()));
-    files.push(("stylesheet.css", stylesheet(palette)));
-    files.push(("settings.json", settings_json(s, palette)));
+    files.insert(0, ("metadata.json", metadata()));
+    files.push(("stylesheet.css", stylesheet(&colors)));
+    files.push(("settings.json", settings_json(s, &colors)));
     files
 }
 
@@ -261,26 +353,27 @@ fn metadata() -> String {
     format!("{doc:#}\n")
 }
 
-fn stylesheet(palette: &TopbarPalette) -> String {
-    palette
-        .slots()
+fn stylesheet(colors: &BTreeMap<&str, String>) -> String {
+    colors
         .iter()
         .fold(STYLESHEET.to_string(), |css, (name, hex)| {
             css.replace(&format!("@{name}@"), hex)
         })
 }
 
-fn settings_json(s: &TopbarSettings, palette: &TopbarPalette) -> String {
-    let colors: serde_json::Map<String, serde_json::Value> = palette
-        .slots()
-        .iter()
-        .map(|(name, hex)| ((*name).to_string(), (*hex).into()))
-        .collect();
+fn settings_json(s: &TopbarSettings, colors: &BTreeMap<&str, String>) -> String {
     let doc = serde_json::json!({
         "cpu": s.cpu,
         "memory": s.memory,
         "gpu": s.gpu,
         "ai_plans": s.ai_plans,
+        "claude": s.claude,
+        "grok": s.grok,
+        "chatgpt": s.chatgpt,
+        "alerts": s.alerts,
+        "warn_at": s.warn_at,
+        "crit_at": s.crit_at,
+        "layout": layout(&s.layout).id,
         "colors": colors,
     });
     format!("{doc:#}\n")
@@ -288,7 +381,9 @@ fn settings_json(s: &TopbarSettings, palette: &TopbarPalette) -> String {
 
 fn extensions(args: &[&str]) -> Result<String> {
     let out = run_timeout(
-        Command::new("gnome-extensions").args(args),
+        Command::new("gnome-extensions")
+            .env("LC_ALL", "C")
+            .args(args),
         None,
         true,
         COMMAND_WAIT,
@@ -307,7 +402,9 @@ fn extensions(args: &[&str]) -> Result<String> {
 /// session has not loaded it.
 fn shell_state() -> Result<Option<String>> {
     let out = run_timeout(
-        Command::new("gnome-extensions").args(["info", UUID]),
+        Command::new("gnome-extensions")
+            .env("LC_ALL", "C")
+            .args(["info", UUID]),
         None,
         true,
         COMMAND_WAIT,
@@ -336,10 +433,13 @@ fn wait_state(done: impl Fn(&str) -> bool) -> Result<String> {
     }
 }
 
-/// Add the extension to (or drop it from) GNOME's `enabled-extensions`.
-fn set_listed(on: bool) -> Result<()> {
+fn listed() -> Result<Vec<String>> {
+    extension_list("enabled-extensions")
+}
+
+fn extension_list(key: &str) -> Result<Vec<String>> {
     let out = run_timeout(
-        Command::new("gsettings").args(["get", "org.gnome.shell", "enabled-extensions"]),
+        Command::new("gsettings").args(["get", "org.gnome.shell", key]),
         None,
         true,
         COMMAND_WAIT,
@@ -347,13 +447,18 @@ fn set_listed(on: bool) -> Result<()> {
     if !out.status.success() {
         bail!("gsettings: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    let mut list = parse_strv(&String::from_utf8_lossy(&out.stdout));
-    if list.iter().any(|u| u == UUID) == on {
+    parse_strv(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Add or remove only the requested UUID, keeping GNOME's other choices.
+fn set_listed(uuid: &str, on: bool) -> Result<()> {
+    let mut list = listed()?;
+    if list.iter().any(|u| u == uuid) == on {
         return Ok(());
     }
-    list.retain(|u| u != UUID);
+    list.retain(|u| u != uuid);
     if on {
-        list.push(UUID.into());
+        list.push(uuid.into());
     }
     let value = format!(
         "[{}]",
@@ -375,24 +480,97 @@ fn set_listed(on: bool) -> Result<()> {
 }
 
 /// `['a@b', 'c@d']` or `@as []` as a list (extension UUIDs hold no quotes).
-fn parse_strv(text: &str) -> Vec<String> {
-    text.split('\'')
-        .skip(1)
-        .step_by(2)
-        .map(str::to_string)
+fn parse_strv(text: &str) -> Result<Vec<String>> {
+    let text = text.trim();
+    if matches!(text, "@as []" | "[]") {
+        return Ok(Vec::new());
+    }
+    let invalid = || anyhow::anyhow!("Unexpected GNOME extension list");
+    let body = text
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(invalid)?;
+    body.split(',')
+        .map(|part| {
+            let id = part
+                .trim()
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .filter(|id| valid_uuid(id))
+                .ok_or_else(invalid)?;
+            Ok(id.to_string())
+        })
         .collect()
+}
+
+fn valid_uuid(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 255
+        && !id.starts_with(['-', '.'])
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"@._-".contains(&c))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_enable_request_is_refused_before_saving() {
+        use crate::hub::tests::{close, hub};
+        use hako_core::ipc::{IpcRequest, Method};
+
+        let mut hub = hub("topbar-conflict");
+        let (tx, rx) = mpsc::channel();
+        hub.topbar.tx = Some(tx);
+        let worker = std::thread::spawn(move || {
+            let Ok(Request::Check {
+                disable: None,
+                reply,
+            }) = rx.recv_timeout(COMMAND_WAIT)
+            else {
+                panic!("enable must check without disabling anything");
+            };
+            reply
+                .send(Ok(vec![TopbarConflict {
+                    name: "Island".into(),
+                    uuid: "live-topbar-stats@local".into(),
+                }]))
+                .unwrap();
+            rx
+        });
+        let got = hub
+            .handle(IpcRequest {
+                id: serde_json::json!(1),
+                method: Method::SetConfig,
+                params: serde_json::json!({"topbar": {"enabled": true}}),
+            })
+            .await;
+        assert_eq!(got.error.unwrap().code, "conflict");
+        assert!(worker.join().unwrap().try_recv().is_err());
+        assert!(!hub.paths.config_toml.exists());
+        close(hub);
+    }
+
     #[test]
     fn every_stylesheet_slot_is_filled() {
         for t in &hako_core::topbar::THEMES {
-            let css = stylesheet(&t.palette);
+            let s = TopbarSettings {
+                theme: t.id.into(),
+                ..TopbarSettings::default()
+            };
+            let css = stylesheet(&colors(&s));
             assert!(!css.contains('@'), "{}: {css}", t.id);
             assert!(css.contains(t.palette.bg), "{}", t.id);
+        }
+    }
+
+    #[test]
+    fn island_js_knows_every_layout() {
+        let js = SOURCES.iter().find(|(n, _)| *n == "island.js").unwrap().1;
+        for l in &hako_core::topbar::LAYOUTS {
+            assert!(js.contains(&format!("    {}: {{metric:", l.id)), "{}", l.id);
         }
     }
 
@@ -401,8 +579,12 @@ mod tests {
         let s = TopbarSettings {
             enabled: true,
             theme: "paper".into(),
+            layout: "pillars".into(),
             gpu: false,
             ai_plans: true,
+            grok: false,
+            colors: [("cpu".to_string(), "#123456".to_string())].into(),
+            warn_at: 70,
             ..TopbarSettings::default()
         };
         let files = render(&s);
@@ -410,7 +592,13 @@ mod tests {
         let settings: serde_json::Value = serde_json::from_str(get("settings.json")).unwrap();
         assert_eq!(settings["gpu"], false);
         assert_eq!(settings["ai_plans"], true);
+        assert_eq!(settings["layout"], "pillars");
         assert_eq!(settings["colors"]["track"], "#000000");
+        assert_eq!(settings["colors"]["cpu"], "#123456");
+        assert_eq!(settings["colors"]["claude"], "#df8a68");
+        assert_eq!(settings["grok"], false);
+        assert_eq!(settings["warn_at"], 70);
+        assert_eq!(settings["alerts"], true);
         let meta: serde_json::Value = serde_json::from_str(get("metadata.json")).unwrap();
         assert_eq!(meta["uuid"], UUID);
         assert_eq!(meta["shell-version"][0], "48");
@@ -435,13 +623,38 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_directory_and_links_are_never_overwritten() {
+        let root = std::env::temp_dir().join(format!("hako-clock-dir-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.join(UUID);
+        let source = root.join("custom");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("extension.js"), "original").unwrap();
+        let s = TopbarSettings::default();
+        assert!(install(&source, &s).is_err());
+        std::os::unix::fs::symlink(&source, &dir).unwrap();
+        assert!(install(&dir, &s).is_err());
+        std::fs::remove_file(&dir).unwrap();
+        install(&dir, &s).unwrap();
+        std::fs::remove_file(dir.join("extension.js")).unwrap();
+        std::os::unix::fs::symlink(source.join("extension.js"), dir.join("extension.js")).unwrap();
+        assert!(install(&dir, &s).is_err());
+        assert_eq!(
+            std::fs::read_to_string(source.join("extension.js")).unwrap(),
+            "original"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn parses_gnome_output() {
         assert_eq!(shell_major("GNOME Shell 50.1\n"), Some(50));
         assert_eq!(shell_major("GNOME Shell 48.alpha"), Some(48));
         assert_eq!(shell_major("bash"), None);
         let info = "hako-topbar@hako\n  Name: hako top bar\n  Enabled: Yes\n  State: ACTIVE\n";
         assert_eq!(parse_state(info).as_deref(), Some("ACTIVE"));
-        assert_eq!(parse_strv("@as []"), Vec::<String>::new());
-        assert_eq!(parse_strv("['a@b', 'c@d']\n"), ["a@b", "c@d"]);
+        assert_eq!(parse_strv("@as []").unwrap(), Vec::<String>::new());
+        assert_eq!(parse_strv("['a@b', 'c@d']\n").unwrap(), ["a@b", "c@d"]);
+        assert!(parse_strv("['a@b', broken]").is_err());
     }
 }

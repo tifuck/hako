@@ -3598,7 +3598,84 @@ fn topbar_turns_on_and_takes_a_theme() {
     click(&mut h, "Nord");
     let s = sent_topbar(&mut h);
     assert_eq!(s.theme, "nord");
+    click(&mut h, "Ticker");
+    let s = sent_topbar(&mut h);
+    assert_eq!(s.layout, "ticker");
+    assert_eq!(s.theme, "nord");
     assert!(s.enabled, "the earlier edit is kept");
+}
+
+#[test]
+fn topbar_tabs_appear_once_on_and_edit_readings_and_alerts() {
+    let mut h = drive(topbar_app(Default::default()));
+    assert!(!shown(&h, "Readings"), "nothing to customise while off");
+    click(&mut h, "Show the top bar");
+    assert!(sent_topbar(&mut h).enabled);
+    click(&mut h, "Readings");
+    click(&mut h, "Show CPU in the bar");
+    assert!(!sent_topbar(&mut h).cpu);
+    assert!(!shown(&h, "Show Grok in the bar"), "plans are off");
+    click(&mut h, "Show AI plan usage");
+    assert!(sent_topbar(&mut h).ai_plans);
+    click(&mut h, "Show Grok in the bar");
+    assert!(!sent_topbar(&mut h).grok);
+    click(&mut h, "Alerts");
+    click(&mut h, "Highlight high readings");
+    let s = sent_topbar(&mut h);
+    assert!(!s.alerts);
+    assert!(!s.cpu && s.ai_plans, "earlier edits are kept");
+}
+
+fn clock_conflict() -> hako_core::topbar::TopbarStatus {
+    hako_core::topbar::TopbarStatus {
+        conflicts: vec![hako_core::topbar::TopbarConflict {
+            name: "Island".into(),
+            uuid: "live-topbar-stats@local".into(),
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn topbar_conflict_requires_confirmation_and_never_toggles_by_itself() {
+    let mut h = drive(topbar_app(clock_conflict()));
+    assert!(shown(&h, "Possible clock conflict"));
+    assert!(shown(&h, "live-topbar-stats@local"));
+    click(&mut h, "Show the top bar");
+    click(&mut h, "Disable…");
+    assert!(shown(&h, "Disable Island?"));
+    click(&mut h, "Cancel");
+    assert!(sent(&mut h).is_empty());
+    click(&mut h, "Disable…");
+    click(&mut h, "Disable extension");
+    assert!(
+        matches!(sent(&mut h).as_slice(), [UiCommand::DisableTopbarConflict(id)] if id == "live-topbar-stats@local")
+    );
+    h.state_mut().0.state.as_mut().unwrap().topbar = Some(Default::default());
+    h.run_steps(4);
+    assert!(sent(&mut h).is_empty());
+    click(&mut h, "Show the top bar");
+    assert!(sent_topbar(&mut h).enabled);
+}
+
+#[test]
+fn topbar_conflict_does_not_block_turning_hako_off() {
+    let mut app = topbar_app(clock_conflict());
+    app.settings.as_mut().unwrap().topbar.enabled = true;
+    let mut h = drive(app);
+    click(&mut h, "Show the top bar");
+    assert!(!sent_topbar(&mut h).enabled);
+}
+
+#[test]
+fn topbar_failed_check_offers_retry_not_activation() {
+    let mut h = drive(topbar_app(hako_core::topbar::TopbarStatus {
+        check_error: Some("GNOME is unavailable".into()),
+        ..Default::default()
+    }));
+    click(&mut h, "Show the top bar");
+    click(&mut h, "Check again");
+    assert!(matches!(sent(&mut h).as_slice(), [UiCommand::CheckTopbar]));
 }
 
 #[test]
@@ -3619,13 +3696,56 @@ fn topbar_explains_an_unsupported_desktop() {
 #[test]
 #[ignore = "needs a GPU (wgpu)"]
 fn snapshot_topbar() {
-    let mut app = topbar_app(hako_core::topbar::TopbarStatus {
-        state: hako_core::topbar::TopbarState::Active,
-        ..Default::default()
-    });
-    if let Some(s) = &mut app.settings {
-        s.topbar.enabled = true;
-        s.topbar.theme = "nord".into();
-    }
-    shoot_app("topbar", [1180.0, 980.0], app, |_| {}, |_| {});
+    let app = || {
+        let mut app = topbar_app(hako_core::topbar::TopbarStatus {
+            state: hako_core::topbar::TopbarState::Active,
+            ..Default::default()
+        });
+        if let Some(s) = &mut app.settings {
+            s.topbar.enabled = true;
+            s.topbar.theme = "nord".into();
+            s.topbar.ai_plans = true;
+            s.topbar.colors.insert("cpu".into(), "#f472b6".into());
+        }
+        app
+    };
+    shoot_app("topbar", [1180.0, 980.0], app(), |_| {}, |_| {});
+    shoot_app(
+        "topbar_readings",
+        [1180.0, 980.0],
+        app(),
+        |_| {},
+        |h| {
+            use egui_kittest::kittest::Queryable;
+            h.get_by_label("Readings").click();
+            h.run_steps(4);
+            h.get_by_label("CPU colour").click();
+            h.run_steps(8);
+        },
+    );
+    shoot_app(
+        "topbar_alerts",
+        [1180.0, 760.0],
+        app(),
+        |_| {},
+        |h| {
+            use egui_kittest::kittest::Queryable;
+            h.get_by_label("Alerts").click();
+            h.run_steps(8);
+        },
+    );
+    shoot_app(
+        "topbar_off",
+        [1180.0, 520.0],
+        topbar_app(Default::default()),
+        |_| {},
+        |_| {},
+    );
+    shoot_app(
+        "topbar_conflict",
+        [900.0, 680.0],
+        topbar_app(clock_conflict()),
+        |_| {},
+        |_| {},
+    );
 }

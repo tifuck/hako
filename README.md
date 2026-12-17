@@ -263,10 +263,19 @@ shortcuts and scripts.
 
 **Desktop → Top bar** puts CPU, RAM and GPU rings around the GNOME clock.
 Click them for the last 5 minutes, network speed and disk use. Pick one of
-seven themes, choose which rings show, and optionally add your Claude, Grok,
-ChatGPT and OpenRouter plan usage (read with the logins already on your
-computer). It needs GNOME Shell 48 to 50; on other desktops the page says so.
+four layouts (rings, level bars, a text ticker or bare level columns, each
+with its own dropdown) and one of seven themes, then give each reading its
+own colour, choose which readings show in the bar and when high readings
+turn to the warning or critical colour, and optionally add your Claude, Grok
+and ChatGPT plan usage (read through the `claude`, `grok` and `codex` CLIs
+with the logins already on your computer). It needs GNOME Shell 48 to 50; on other desktops the page says so.
 The first time you turn it on, GNOME may ask you to log out and back in once.
+
+If another enabled extension may also move the clock, hako lists it by name
+and ID before enabling the top bar. Leave hako off to keep your current setup,
+or choose **Disable…** and confirm each extension. Nothing is uninstalled.
+If you made changes in GNOME Extensions, select **Check again**. Detection is
+best-effort: a custom extension may not advertise that it moves the clock.
 
 ### Make it yours
 

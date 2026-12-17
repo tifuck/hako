@@ -1119,7 +1119,9 @@ fn wanted_apps(scene: &Scene, up: &[&str], graph: &Graph) -> BTreeMap<u32, (Move
 
 /// The ALSA capture devices `scene`'s hardware inputs take that keep less
 /// than `frames` of headroom and were not given it yet (`given`: frames by
-/// `object.serial`): `(id, object.serial, input id)`.
+/// `object.serial`): `(id, object.serial, input id, open)`. PipeWire shows a
+/// device's headroom, and applies a new one, only when it opens: one that is
+/// `open` (running) has to be reopened to get it.
 ///
 /// A device on another clock than the graph's driver is resampled to it, and
 /// PipeWire reads it `headroom` frames behind its fill. Onboard cards get
@@ -1131,8 +1133,8 @@ fn short_headroom(
     graph: &Graph,
     frames: u32,
     given: &HashMap<String, u32>,
-) -> Vec<(u32, String, String)> {
-    let mut short: Vec<(u32, String, String)> = Vec::new();
+) -> Vec<(u32, String, String, bool)> {
+    let mut short: Vec<(u32, String, String, bool)> = Vec::new();
     for input in &scene.inputs {
         let InputKind::Hardware { sources } = &input.kind else {
             continue;
@@ -1155,7 +1157,7 @@ fn short_headroom(
                 && given.get(&serial) != Some(&frames)
                 && !short.iter().any(|(other, ..)| *other == id)
             {
-                short.push((id, serial, input.id.clone()));
+                short.push((id, serial, input.id.clone(), node.running));
             }
         }
     }
@@ -2048,17 +2050,17 @@ impl MixerGraph {
     }
 
     /// Give the capture devices sources take one cycle of headroom
-    /// (`short_headroom`) before they are linked. PipeWire applies it when a
-    /// device opens or its driver changes, so when linking makes it follow
-    /// another clock; one that already did gets it at its next change.
+    /// (`short_headroom`). PipeWire applies it when a device opens, and a
+    /// device shows its headroom only once it is open, so the first heal after
+    /// linking sets it and reopens the device (a short gap, once per device).
     fn sync_headroom(&mut self, engine: &Engine, scene: &Scene, problems: &mut Vec<StripProblem>) {
         let frames = self.latency;
         let (short, left) = engine.with_graph(|graph| {
             let short: Vec<_> = short_headroom(scene, graph, frames, &self.headroom)
                 .into_iter()
-                .map(|(id, serial, input)| {
+                .map(|(id, serial, input, open)| {
                     let before = graph.nodes.get(&id).and_then(headroom_of);
-                    (id, serial, input, before)
+                    (id, serial, input, open, before)
                 })
                 .collect();
             (short, headroom_left(scene, graph, &self.headroom_before))
@@ -2066,10 +2068,15 @@ impl MixerGraph {
         for key in left {
             self.restore_headroom(engine, &key);
         }
-        for (id, serial, input, before) in short {
+        for (id, serial, input, open, before) in short {
             match headroom_pod(frames).and_then(|pod| engine.set_props(id, pod)) {
                 Ok(()) => {
                     info!("mixer: capture device {id} gets {frames} frames of headroom");
+                    if open {
+                        if let Err(e) = engine.suspend(id, &serial, None) {
+                            warn!("mixer: reopening capture device {id} for its headroom: {e:#}");
+                        }
+                    }
                     self.headroom.insert(serial.clone(), frames);
                     if let Some(before) = before {
                         self.headroom_before.entry(serial).or_insert((id, before));
@@ -4083,7 +4090,18 @@ mod tests {
         let none = HashMap::new();
         assert_eq!(
             short_headroom(&scene, &graph, 256, &none),
-            [(1, "10".to_string(), "desk".to_string())]
+            [(1, "10".to_string(), "desk".to_string(), false)]
+        );
+        // Already open: it is reopened to get the headroom.
+        let mut open = graph_with(&[(
+            "mic-a",
+            "Audio/Source",
+            &[("api.alsa.headroom", "32"), ("object.serial", "10")],
+        )]);
+        open.nodes.get_mut(&1).unwrap().running = true;
+        assert_eq!(
+            short_headroom(&scene, &open, 256, &none),
+            [(1, "10".to_string(), "desk".to_string(), true)]
         );
         assert_eq!(short_headroom(&scene, &graph, 512, &none).len(), 2);
         // Given at this latency: not again until the device reopens with it.

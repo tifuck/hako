@@ -858,7 +858,13 @@ pub fn text_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Res
 
 /// Fade + slight rise when `key` changes (page / tab transitions).
 pub fn page_transition(ui: &mut Ui, key: impl std::hash::Hash) {
-    let id = egui::Id::new("page_transition");
+    transition_in(ui, "page_transition", key);
+}
+
+/// [`page_transition`] with its own `slot`, for tabs inside a page that
+/// already has one (one slot holds one key).
+pub fn transition_in(ui: &mut Ui, slot: &str, key: impl std::hash::Hash) {
+    let id = egui::Id::new(slot);
     let key_id = egui::Id::new(key);
     let now = ui.input(|i| i.time);
     let started = match ui.ctx().data(|d| d.get_temp::<(egui::Id, f64)>(id)) {
