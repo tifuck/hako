@@ -1117,11 +1117,14 @@ fn wanted_apps(scene: &Scene, up: &[&str], graph: &Graph) -> BTreeMap<u32, (Move
         .collect()
 }
 
-/// The ALSA capture devices `scene`'s hardware inputs take that keep less
-/// than `frames` of headroom and were not given it yet (`given`: frames by
-/// `object.serial`): `(id, object.serial, input id, open)`. PipeWire shows a
-/// device's headroom, and applies a new one, only when it opens: one that is
-/// `open` (running) has to be reopened to get it.
+/// The ALSA capture devices `scene`'s hardware inputs take that are asked
+/// for less than `frames` of headroom and were not given it yet (`given`:
+/// frames by `object.serial`): `(id, object.serial, input id, open, asked)`.
+/// PipeWire applies a new headroom only when the device opens: one that is
+/// `open` (running) has to be reopened to get it. The `api.alsa.headroom`
+/// prop is what it opened with, stale once the request changed (a restarted
+/// hakod found 256 there on a device its predecessor had set back to 32), so
+/// only the request (`Node::requested_headroom`) is looked at.
 ///
 /// A device on another clock than the graph's driver is resampled to it, and
 /// PipeWire reads it `headroom` frames behind its fill. Onboard cards get
@@ -1133,8 +1136,8 @@ fn short_headroom(
     graph: &Graph,
     frames: u32,
     given: &HashMap<String, u32>,
-) -> Vec<(u32, String, String, bool)> {
-    let mut short: Vec<(u32, String, String, bool)> = Vec::new();
+) -> Vec<(u32, String, String, bool, u32)> {
+    let mut short: Vec<(u32, String, String, bool, u32)> = Vec::new();
     for input in &scene.inputs {
         let InputKind::Hardware { sources } = &input.kind else {
             continue;
@@ -1146,10 +1149,7 @@ fn short_headroom(
             else {
                 continue;
             };
-            let headroom = node.props.get("api.alsa.headroom");
-            let (Some(headroom), Some(serial)) =
-                (headroom.and_then(|h| h.parse::<u32>().ok()), serial(node))
-            else {
+            let (Some(headroom), Some(serial)) = (node.requested_headroom, serial(node)) else {
                 continue;
             };
             if node.media_class == "Audio/Source"
@@ -1157,15 +1157,11 @@ fn short_headroom(
                 && given.get(&serial) != Some(&frames)
                 && !short.iter().any(|(other, ..)| *other == id)
             {
-                short.push((id, serial, input.id.clone(), node.running));
+                short.push((id, serial, input.id.clone(), node.running, headroom));
             }
         }
     }
     short
-}
-
-fn headroom_of(node: &Node) -> Option<u32> {
-    node.props.get("api.alsa.headroom")?.parse().ok()
 }
 
 /// The devices in `before` (by `object.serial`) no source of `scene` takes.
@@ -2050,19 +2046,12 @@ impl MixerGraph {
     }
 
     /// Give the capture devices sources take one cycle of headroom
-    /// (`short_headroom`). PipeWire applies it when a device opens, and a
-    /// device shows its headroom only once it is open, so the first heal after
-    /// linking sets it and reopens the device (a short gap, once per device).
+    /// (`short_headroom`). PipeWire applies it when a device opens, so one
+    /// that is open already is reopened (a short gap, once per device).
     fn sync_headroom(&mut self, engine: &Engine, scene: &Scene, problems: &mut Vec<StripProblem>) {
         let frames = self.latency;
         let (short, left) = engine.with_graph(|graph| {
-            let short: Vec<_> = short_headroom(scene, graph, frames, &self.headroom)
-                .into_iter()
-                .map(|(id, serial, input, open)| {
-                    let before = graph.nodes.get(&id).and_then(headroom_of);
-                    (id, serial, input, open, before)
-                })
-                .collect();
+            let short = short_headroom(scene, graph, frames, &self.headroom);
             (short, headroom_left(scene, graph, &self.headroom_before))
         });
         for key in left {
@@ -2078,9 +2067,7 @@ impl MixerGraph {
                         }
                     }
                     self.headroom.insert(serial.clone(), frames);
-                    if let Some(before) = before {
-                        self.headroom_before.entry(serial).or_insert((id, before));
-                    }
+                    self.headroom_before.entry(serial).or_insert((id, before));
                 }
                 Err(error) => problems.push(problem(&input, format!("headroom: {error:#}"))),
             }
@@ -4070,56 +4057,61 @@ mod tests {
         assert!(!links.iter().any(|(_, t, _)| t.0 == "hako-test-x-out_B1"));
     }
 
-    /// ALSA capture devices short of a cycle of headroom get it once per
-    /// node; enough already, not ALSA or given it at this latency: left alone.
+    /// ALSA capture devices asked for less than a cycle of headroom get it
+    /// once per node; asked for enough, not ALSA (no request known), not a
+    /// capture device or given it at this latency: left alone.
     #[test]
     fn capture_devices_get_a_cycle_of_headroom() {
         let scene = scene();
-        let graph = graph_with(&[
+        let asked = |graph: &mut Graph, id: u32, frames: u32| {
+            graph.nodes.get_mut(&id).unwrap().requested_headroom = Some(frames);
+        };
+        let mut graph = graph_with(&[
+            ("mic-a", "Audio/Source", &[("object.serial", "10")]),
+            ("mic-b", "Audio/Source", &[("object.serial", "11")]),
+        ]);
+        asked(&mut graph, 1, 0);
+        asked(&mut graph, 2, 256);
+        let none = HashMap::new();
+        let short = |graph: &Graph, frames, given: &HashMap<String, u32>| {
+            short_headroom(&scene, graph, frames, given)
+        };
+        assert_eq!(
+            short(&graph, 256, &none),
+            [(1, "10".to_string(), "desk".to_string(), false, 0)]
+        );
+        assert_eq!(short(&graph, 512, &none).len(), 2);
+        // Given at this latency: not again.
+        let given = HashMap::from([("10".to_string(), 256)]);
+        assert!(short(&graph, 256, &given).is_empty());
+        // A new latency is given again.
+        assert_eq!(short(&graph, 512, &given).len(), 2);
+
+        // Open, and showing the 256 it opened with after its request was set
+        // back to 32: the request counts, and it is reopened.
+        let mut stale = graph_with(&[(
+            "mic-a",
+            "Audio/Source",
+            &[("api.alsa.headroom", "256"), ("object.serial", "10")],
+        )]);
+        asked(&mut stale, 1, 32);
+        stale.nodes.get_mut(&1).unwrap().running = true;
+        assert_eq!(
+            short(&stale, 256, &none),
+            [(1, "10".to_string(), "desk".to_string(), true, 32)]
+        );
+
+        // No request known (not ALSA), or not a capture device.
+        let mut graph = graph_with(&[
             (
                 "mic-a",
                 "Audio/Source",
                 &[("api.alsa.headroom", "32"), ("object.serial", "10")],
             ),
-            (
-                "mic-b",
-                "Audio/Source",
-                &[("api.alsa.headroom", "256"), ("object.serial", "11")],
-            ),
+            ("mic-b", "Audio/Sink", &[("object.serial", "11")]),
         ]);
-        let none = HashMap::new();
-        assert_eq!(
-            short_headroom(&scene, &graph, 256, &none),
-            [(1, "10".to_string(), "desk".to_string(), false)]
-        );
-        // Already open: it is reopened to get the headroom.
-        let mut open = graph_with(&[(
-            "mic-a",
-            "Audio/Source",
-            &[("api.alsa.headroom", "32"), ("object.serial", "10")],
-        )]);
-        open.nodes.get_mut(&1).unwrap().running = true;
-        assert_eq!(
-            short_headroom(&scene, &open, 256, &none),
-            [(1, "10".to_string(), "desk".to_string(), true)]
-        );
-        assert_eq!(short_headroom(&scene, &graph, 512, &none).len(), 2);
-        // Given at this latency: not again until the device reopens with it.
-        let given = HashMap::from([("10".to_string(), 256)]);
-        assert!(short_headroom(&scene, &graph, 256, &given).is_empty());
-        // A new latency is given again.
-        assert_eq!(short_headroom(&scene, &graph, 512, &given).len(), 2);
-
-        // Not an ALSA device (no headroom), or not a capture device.
-        let graph = graph_with(&[
-            ("mic-a", "Audio/Source", &[("object.serial", "10")]),
-            (
-                "mic-b",
-                "Audio/Sink",
-                &[("api.alsa.headroom", "32"), ("object.serial", "11")],
-            ),
-        ]);
-        assert!(short_headroom(&scene, &graph, 256, &none).is_empty());
+        asked(&mut graph, 2, 0);
+        assert!(short(&graph, 256, &none).is_empty());
     }
 
     /// A one-channel sink (Bluetooth HFP, a speakerphone) gets the strip's
@@ -4186,6 +4178,35 @@ mod tests {
     use crate::engine::engine;
     use std::io::Write as _;
     use std::process::{Command, Stdio};
+
+    /// Read-only: every ALSA capture device reports the headroom asked of it.
+    #[test]
+    #[ignore = "needs a running PipeWire session with an ALSA capture device"]
+    fn live_alsa_capture_devices_report_their_requested_headroom() {
+        let engine = engine().unwrap();
+        let alsa = |node: &Node| {
+            node.media_class == "Audio/Source"
+                && node
+                    .props
+                    .get("object.path")
+                    .is_some_and(|p| p.starts_with("alsa:"))
+        };
+        let known = engine
+            .wait_for(NODE_WAIT, |graph| {
+                let mut devices = graph.nodes.values().filter(|n| alsa(n)).peekable();
+                Ok(devices.peek().is_some() && devices.all(|n| n.requested_headroom.is_some()))
+            })
+            .unwrap();
+        engine.with_graph(|graph| {
+            for node in graph.nodes.values().filter(|n| alsa(n)) {
+                println!("{}: asked {:?}", node.name, node.requested_headroom);
+            }
+        });
+        assert!(
+            known,
+            "an ALSA capture device reports no requested headroom"
+        );
+    }
 
     #[test]
     #[ignore = "briefly changes the clock on a running 48 kHz Yamaha MG-XU capture device"]

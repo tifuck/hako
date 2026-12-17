@@ -67,6 +67,9 @@ pub struct Node {
     /// ALSA capture: negotiated `Format` and requested `audio.rate` (0 = automatic).
     pub format_rate: Option<u32>,
     pub requested_rate: Option<u32>,
+    /// ALSA capture: requested `api.alsa.headroom`. The `api.alsa.headroom`
+    /// prop is what the device opened with, and goes stale when this changes.
+    pub requested_headroom: Option<u32>,
     /// Global props, then the bound node's full info props.
     pub props: HashMap<String, String>,
 }
@@ -224,8 +227,11 @@ impl Graph {
                 });
             }
             ParamType::Props => {
-                if let Some(rate) = pod.and_then(requested_rate) {
+                if let Some(rate) = pod.and_then(|pod| requested(pod, c"audio.rate")) {
                     node.requested_rate = Some(rate);
+                }
+                if let Some(frames) = pod.and_then(|pod| requested(pod, c"api.alsa.headroom")) {
+                    node.requested_headroom = Some(frames);
                 }
             }
             _ => {}
@@ -343,16 +349,17 @@ fn alsa_int_pod(key: &str, value: u32) -> Result<Vec<u8>> {
 }
 
 /// The adapter emits more than one Props object. Only the ALSA one
-/// carries the rate to restore; it need not match the running format.
-fn requested_rate(pod: &Pod) -> Option<u32> {
+/// carries `key` (the rate to restore, which need not match the running
+/// format; the headroom).
+fn requested(pod: &Pod, key: &std::ffi::CStr) -> Option<u32> {
     let params = pod
         .as_object()
         .ok()?
         .find_prop(spa::utils::Id(spa::sys::SPA_PROP_params))?;
     let mut fields = params.value().as_struct().ok()?.fields();
-    while let Some(key) = fields.next() {
+    while let Some(name) = fields.next() {
         let value = fields.next()?;
-        if key.get_string_raw().ok()?? == c"audio.rate" {
+        if name.get_string_raw().ok()?? == key {
             return value.get_int().ok()?.try_into().ok();
         }
     }
@@ -1285,10 +1292,13 @@ mod tests {
     fn requested_capture_rate_keeps_automatic_distinct_from_missing() {
         for rate in [0, 44_100, 48_000] {
             let bytes = alsa_int_pod("audio.rate", rate).unwrap();
-            assert_eq!(requested_rate(Pod::from_bytes(&bytes).unwrap()), Some(rate));
+            let pod = Pod::from_bytes(&bytes).unwrap();
+            assert_eq!(requested(pod, c"audio.rate"), Some(rate));
         }
         let bytes = headroom_pod(256).unwrap();
-        assert_eq!(requested_rate(Pod::from_bytes(&bytes).unwrap()), None);
+        let pod = Pod::from_bytes(&bytes).unwrap();
+        assert_eq!(requested(pod, c"audio.rate"), None);
+        assert_eq!(requested(pod, c"api.alsa.headroom"), Some(256));
     }
 
     #[test]
