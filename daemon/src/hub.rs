@@ -538,6 +538,20 @@ impl DaemonHub {
     /// partial changes at once keep each other's fields. The legacy line-in
     /// fields are stored as given (older UIs send them).
     fn set_config(&self, params: serde_json::Value) -> Result<AppSettings> {
+        // Check before saving, even for an older UI or a stale page. Never
+        // wait on GNOME under the shared config lock.
+        if params.pointer("/topbar/enabled").and_then(|v| v.as_bool()) == Some(true) {
+            if let Some(conflict) = self.topbar.check(None)?.first() {
+                return Err(Refused::new(
+                    "conflict",
+                    format!(
+                        "{} may also control the clock. Review conflicts under Desktop → Top bar.",
+                        conflict.name
+                    ),
+                )
+                .into());
+            }
+        }
         let (cfg, topbar_changed) = update_app_config(&self.paths, |cfg| {
             let s = serde_json::from_value::<AppSettings>(overlay(&self.app_settings(cfg), params))
                 .map_err(|e| Refused::new("invalid_value", format!("{e:#}")))?;
@@ -646,6 +660,7 @@ impl DaemonHub {
                 | Method::DeleteProfile
                 | Method::ResetAudio
                 | Method::SetConfig
+                | Method::DisableTopbarConflict
                 | Method::SetRemap
                 | Method::ClearRemap
                 | Method::StartCapture
@@ -813,6 +828,20 @@ impl DaemonHub {
                 match tokio::task::block_in_place(|| self.set_config(req.params)) {
                     Ok(saved) => IpcResponse::ok(id, saved),
                     Err(e) => IpcResponse::err(id, Refused::code(&e), format!("{e:#}")),
+                }
+            }
+            Method::CheckTopbar | Method::DisableTopbarConflict => {
+                let disable = if req.method == Method::DisableTopbarConflict {
+                    let Some(uuid) = req.params.as_str() else {
+                        return IpcResponse::err(id, "invalid_value", "Expected an extension UUID");
+                    };
+                    Some(uuid.to_owned())
+                } else {
+                    None
+                };
+                match tokio::task::block_in_place(|| self.topbar.check(disable)) {
+                    Ok(conflicts) => IpcResponse::ok(id, conflicts),
+                    Err(e) => IpcResponse::err(id, "io", format!("{e:#}")),
                 }
             }
             Method::GetRemaps => {

@@ -312,6 +312,7 @@ fn read_only(method: Method) -> bool {
     matches!(
         method,
         Method::GetState
+            | Method::CheckTopbar
             | Method::GetMixer
             | Method::GetNet
             | Method::GetHotkeys
@@ -657,6 +658,16 @@ impl eframe::App for App {
                     Method::SetConfig,
                     settings_patch(&before, &after),
                     Feedback::quiet("Couldn't save settings"),
+                ),
+                UiCommand::CheckTopbar => ClientCmd::Call(
+                    Method::CheckTopbar,
+                    serde_json::Value::Null,
+                    Feedback::quiet("Couldn't check GNOME extensions"),
+                ),
+                UiCommand::DisableTopbarConflict(uuid) => ClientCmd::Call(
+                    Method::DisableTopbarConflict,
+                    serde_json::Value::String(uuid),
+                    Feedback::quiet("Couldn't disable the extension"),
                 ),
                 UiCommand::OpenPath(p) => {
                     self.open_path(p);

@@ -25,6 +25,10 @@ pub enum Method {
     ResetAudio,
     GetConfig,
     SetConfig,
+    /// Refresh possible GNOME clock conflicts in `HubState::topbar`.
+    CheckTopbar,
+    /// A single confirmed extension UUID (JSON string), never a saved preference.
+    DisableTopbarConflict,
     GetRemaps,
     SetRemap,
     ClearRemap,

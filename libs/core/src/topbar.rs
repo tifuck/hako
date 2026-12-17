@@ -4,6 +4,7 @@
 //! the UI edits [`TopbarSettings`] through `AppSettings::topbar`.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// The extension's UUID (its folder under `gnome-shell/extensions`).
 pub const UUID: &str = "hako-topbar@hako";
@@ -18,13 +19,26 @@ pub struct TopbarSettings {
     pub enabled: bool,
     /// A [`THEMES`] id; empty means the first.
     pub theme: String,
-    /// Rings shown in the capsule (the sheet always shows every one).
+    /// A [`LAYOUTS`] id; empty means the first. Independent of the theme.
+    pub layout: String,
+    /// Readings shown in the capsule (the sheet always shows every one).
     pub cpu: bool,
     pub memory: bool,
     pub gpu: bool,
-    /// Claude / Grok / ChatGPT / OpenRouter usage, read with the CLI logins
-    /// already on this machine.
+    /// Claude / Grok / ChatGPT plan usage, read through their CLIs
+    /// (`claude`, `grok`, `codex`) with the logins already on this machine.
     pub ai_plans: bool,
+    /// Plans shown in the capsule, like `cpu` (only with `ai_plans`).
+    pub claude: bool,
+    pub grok: bool,
+    pub chatgpt: bool,
+    /// Colours that replace the theme's, by [`COLOR_KEYS`] id, as `#rrggbb`.
+    pub colors: BTreeMap<String, String>,
+    /// Tint readings at `warn_at` / `crit_at` percent and above with the
+    /// `warn` / `crit` colours; off keeps every reading its own colour.
+    pub alerts: bool,
+    pub warn_at: u8,
+    pub crit_at: u8,
 }
 
 impl Default for TopbarSettings {
@@ -32,6 +46,14 @@ impl Default for TopbarSettings {
         Self {
             enabled: false,
             theme: String::new(),
+            layout: String::new(),
+            claude: true,
+            grok: true,
+            chatgpt: true,
+            colors: BTreeMap::new(),
+            alerts: true,
+            warn_at: 80,
+            crit_at: 95,
             cpu: true,
             memory: true,
             gpu: true,
@@ -40,12 +62,24 @@ impl Default for TopbarSettings {
     }
 }
 
+/// An enabled extension that may try to move or replace the same GNOME clock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopbarConflict {
+    pub uuid: String,
+    pub name: String,
+}
+
 /// What hakod last found the extension doing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopbarStatus {
     /// Why this desktop cannot show it; `None` when it can.
     pub unsupported: Option<String>,
     pub state: TopbarState,
+    #[serde(default)]
+    pub conflicts: Vec<TopbarConflict>,
+    /// An unavailable extension list is not an all-clear.
+    #[serde(default)]
+    pub check_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,11 +328,109 @@ pub fn theme(id: &str) -> &'static TopbarTheme {
     THEMES.iter().find(|t| t.id == id).unwrap_or(&THEMES[0])
 }
 
+/// How the capsule and its sheet arrange the same readings (`island.js`
+/// `LAYOUTS` has the same ids).
+pub struct TopbarLayout {
+    /// Stored in `config.toml`; never rename.
+    pub id: &'static str,
+    pub label: &'static str,
+    /// One line for the picker.
+    pub blurb: &'static str,
+}
+
+/// The first layout is the default.
+pub const LAYOUTS: [TopbarLayout; 4] = [
+    TopbarLayout {
+        id: "island",
+        label: "Island",
+        blurb: "Rings around the clock; big rings and charts in two columns",
+    },
+    TopbarLayout {
+        id: "meters",
+        label: "Meters",
+        blurb: "Numbers over level bars; one column of labelled bars",
+    },
+    TopbarLayout {
+        id: "ticker",
+        label: "Ticker",
+        blurb: "Clock first, then named readings; a table with a trace per line",
+    },
+    TopbarLayout {
+        id: "pillars",
+        label: "Pillars",
+        blurb: "Level columns, no numbers; a board of large figures",
+    },
+];
+
+/// Readings whose colour can be changed: `(id, label)`. The id is a
+/// [`TopbarPalette`] slot or a plan id.
+pub const COLOR_KEYS: [(&str, &str); 10] = [
+    ("cpu", "CPU"),
+    ("memory", "RAM"),
+    ("gpu", "GPU"),
+    ("network", "Network"),
+    ("disk", "Disk"),
+    ("claude", "Claude"),
+    ("grok", "Grok"),
+    ("chatgpt", "ChatGPT"),
+    ("warn", "Warning"),
+    ("crit", "Critical"),
+];
+
+/// Plan colours, the same in every theme.
+const PLAN_COLORS: [(&str, &str); 3] = [
+    ("claude", "#df8a68"),
+    ("grok", "#63d7fa"),
+    ("chatgpt", "#6fdaa9"),
+];
+
+/// Every colour the extension uses: the theme's palette and the plan
+/// colours, with the user's [`TopbarSettings::colors`] on top.
+pub fn colors(s: &TopbarSettings) -> BTreeMap<&'static str, String> {
+    let mut out: BTreeMap<&'static str, String> = theme(&s.theme)
+        .palette
+        .slots()
+        .into_iter()
+        .chain(PLAN_COLORS)
+        .map(|(k, v)| (k, v.to_string()))
+        .collect();
+    for (key, _) in COLOR_KEYS {
+        if let Some(hex) = s.colors.get(key) {
+            out.insert(key, hex.clone());
+        }
+    }
+    out
+}
+
+fn is_hex(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The layout for a settings id; unknown or empty ids give the default.
+pub fn layout(id: &str) -> &'static TopbarLayout {
+    LAYOUTS.iter().find(|l| l.id == id).unwrap_or(&LAYOUTS[0])
+}
+
 /// Settings checks that are the caller's fault.
 pub fn validate(s: &TopbarSettings) -> Result<(), String> {
     if !s.theme.is_empty() && !THEMES.iter().any(|t| t.id == s.theme) {
         let ids: Vec<_> = THEMES.iter().map(|t| t.id).collect();
         return Err(format!("top bar theme must be one of {}", ids.join(", ")));
+    }
+    if !s.layout.is_empty() && !LAYOUTS.iter().any(|l| l.id == s.layout) {
+        let ids: Vec<_> = LAYOUTS.iter().map(|l| l.id).collect();
+        return Err(format!("top bar layout must be one of {}", ids.join(", ")));
+    }
+    for (key, hex) in &s.colors {
+        if !COLOR_KEYS.iter().any(|(k, _)| k == key) {
+            return Err(format!("top bar has no colour named {key}"));
+        }
+        if !is_hex(hex) {
+            return Err(format!("top bar colour {key} must be #rrggbb, not {hex}"));
+        }
+    }
+    if !(1..=99).contains(&s.warn_at) || s.crit_at <= s.warn_at || s.crit_at > 100 {
+        return Err("top bar alerts need 1 <= warning < critical <= 100".into());
     }
     Ok(())
 }
@@ -315,10 +447,7 @@ mod tests {
         assert_eq!(ids.len(), THEMES.len());
         for t in &THEMES {
             for (slot, hex) in t.palette.slots() {
-                let ok = hex.len() == 7
-                    && hex.starts_with('#')
-                    && hex[1..].bytes().all(|b| b.is_ascii_hexdigit());
-                assert!(ok, "{} {slot}: {hex}", t.id);
+                assert!(is_hex(hex), "{} {slot}: {hex}", t.id);
             }
         }
         assert_eq!(theme("").id, "island");
@@ -333,5 +462,61 @@ mod tests {
         assert!(validate(&s).is_ok());
         s.theme = "neon".into();
         assert!(validate(&s).is_err());
+    }
+
+    #[test]
+    fn layouts_have_unique_ids_and_unknown_ones_are_refused() {
+        let mut ids: Vec<_> = LAYOUTS.iter().map(|l| l.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), LAYOUTS.len());
+        assert_eq!(layout("").id, "island");
+        assert_eq!(layout("nope").id, "island");
+        let mut s = TopbarSettings {
+            layout: "ticker".into(),
+            ..TopbarSettings::default()
+        };
+        assert!(validate(&s).is_ok());
+        s.layout = "grid".into();
+        assert!(validate(&s).is_err());
+    }
+
+    #[test]
+    fn every_colour_key_has_a_default_and_overrides_win() {
+        let mut s = TopbarSettings::default();
+        let base = colors(&s);
+        for (key, _) in COLOR_KEYS {
+            assert!(base.contains_key(key), "{key}");
+        }
+        s.colors.insert("cpu".into(), "#123456".into());
+        assert_eq!(colors(&s)["cpu"], "#123456");
+        assert_eq!(colors(&s)["memory"], base["memory"]);
+        assert!(validate(&s).is_ok());
+    }
+
+    #[test]
+    fn bad_colours_and_thresholds_are_refused() {
+        let mut s = TopbarSettings::default();
+        s.colors.insert("bg".into(), "#000000".into());
+        assert!(validate(&s).is_err());
+        s.colors = [("cpu".to_string(), "red".to_string())].into();
+        assert!(validate(&s).is_err());
+        s.colors.clear();
+        s.warn_at = 95;
+        assert!(validate(&s).is_err());
+        s.warn_at = 0;
+        s.crit_at = 50;
+        assert!(validate(&s).is_err());
+        s.warn_at = 40;
+        assert!(validate(&s).is_ok());
+    }
+
+    #[test]
+    fn older_settings_get_the_new_defaults() {
+        let s: TopbarSettings =
+            serde_json::from_str(r#"{"enabled": true, "theme": "nord"}"#).unwrap();
+        assert!(s.claude && s.alerts);
+        assert_eq!((s.warn_at, s.crit_at), (80, 95));
+        assert!(validate(&s).is_ok());
     }
 }

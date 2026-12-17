@@ -59,6 +59,10 @@ pub enum UiCommand {
         before: Box<AppSettings>,
         after: Box<AppSettings>,
     },
+    /// Refresh the GNOME extension list on the Top bar page.
+    CheckTopbar,
+    /// Disable only the extension the user confirmed, by UUID.
+    DisableTopbarConflict(String),
     /// Ask the client to open a path in the file manager.
     OpenPath(String),
     StartCapture {
@@ -564,6 +568,9 @@ impl HakoAppUi {
                     target = Some(resp.rect);
                 }
                 if resp.clicked() {
+                    if st.topbar.as_ref().is_some_and(|s| s.unsupported.is_none()) {
+                        out.push(UiCommand::CheckTopbar);
+                    }
                     self.show_topbar = true;
                     self.show_mixer = false;
                     self.show_net = false;
@@ -1413,7 +1420,12 @@ fn header_identity(ui: &mut egui::Ui, d: &DeviceSnapshot) {
 }
 
 /// Underlined tabs; the indicator slides to the active tab.
-fn tab_bar(ui: &mut egui::Ui, id: egui::Id, tabs: &[&str], active: usize) -> Option<usize> {
+pub(crate) fn tab_bar(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    tabs: &[&str],
+    active: usize,
+) -> Option<usize> {
     let mut clicked = None;
     let mut rects = Vec::new();
     let resp = ui.horizontal(|ui| {
