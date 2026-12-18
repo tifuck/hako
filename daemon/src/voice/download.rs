@@ -142,7 +142,7 @@ impl Drop for Download {
 fn curl(f: &Fetch) -> Command {
     // Tests serve files from `file://` URLs.
     let proto = if cfg!(test) { "=https,file" } else { "=https" };
-    let mut c = Command::new("curl");
+    let mut c = Command::new("/usr/bin/curl");
     c.args([
         "--fail",
         "--silent",
@@ -542,6 +542,7 @@ mod tests {
             sha256: String::new(),
             dest: "/nonexistent/x".into(),
         };
+        assert_eq!(curl(&f).get_program(), "/usr/bin/curl");
         let args: Vec<_> = curl(&f)
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())

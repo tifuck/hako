@@ -109,6 +109,7 @@ pub(crate) fn kill_orphans() {
         }
         restore_saved(Some(&saved_cards_path(&Naming::daemon())), &[]);
         restore_moved(&saved_apps_path(&Naming::daemon()));
+        restore_saved_headroom(&saved_headroom_path(&Naming::daemon()));
     }
 }
 
@@ -1382,6 +1383,11 @@ fn saved_apps_path(naming: &Naming) -> PathBuf {
     hako_core::default_socket_path().with_file_name(format!("{}mixer-apps.json", naming.files))
 }
 
+/// `MixerGraph::saved_headroom` of a graph named `naming`.
+fn saved_headroom_path(naming: &Naming) -> PathBuf {
+    hako_core::default_socket_path().with_file_name(format!("{}mixer-headroom.json", naming.files))
+}
+
 /// The saved-cards and saved-apps files are read, changed and written one
 /// caller at a time (the mixer's thread, the kill-switch's).
 static RECORDS: Mutex<()> = Mutex::new(());
@@ -1521,6 +1527,42 @@ fn restore_moved(saved: &Path) {
     }
 }
 
+/// Give back capture headroom a crashed run left raised (`saved`:
+/// `MixerGraph::saved_headroom`): kept while PipeWire cannot be reached;
+/// devices whose restore fails stay for the next try.
+fn restore_saved_headroom(saved: &Path) {
+    let _records = records();
+    let saved_map: BTreeMap<String, (u32, u32)> =
+        read_record(saved, |text| serde_json::from_str(text));
+    if saved_map.is_empty() {
+        return;
+    }
+    let Ok(engine) = engine() else {
+        return;
+    };
+    let mut kept = BTreeMap::new();
+    for (key, (id, before)) in saved_map {
+        let there = engine.with_graph(|g| {
+            g.nodes
+                .get(&id)
+                .is_some_and(|n| serial(n).as_deref() == Some(key.as_str()))
+        });
+        if there {
+            match headroom_pod(before).and_then(|pod| engine.set_props(id, pod)) {
+                Ok(()) => info!("mixer: capture device {id} back to {before} frames of headroom"),
+                Err(e) => {
+                    warn!("mixer: capture device {id} headroom back to {before}: {e:#}");
+                    kept.insert(key, (id, before));
+                }
+            }
+        }
+    }
+    let encoded = (!kept.is_empty()).then(|| serde_json::to_string(&kept));
+    if let Err(e) = write_record(saved, encoded) {
+        warn!("mixer: {}: {e:#}", saved.display());
+    }
+}
+
 /// Why `def` cannot be started: one of its nodes exists already (`taken`)
 /// or another strip of this build makes it too (`made`, filled as it goes).
 fn clash(def: &StripDef, taken: &[String], made: &mut BTreeSet<String>) -> Option<String> {
@@ -1565,6 +1607,8 @@ pub struct MixerGraph {
     /// Their node id and headroom before, by `object.serial`: given back
     /// when no source takes them any more and at teardown.
     headroom_before: HashMap<String, (u32, u32)>,
+    /// `headroom_before` for the next start after a crash (`None`: not kept).
+    saved_headroom: Option<PathBuf>,
     resume: Option<Resume>,
     /// Links that failed (`link_failed`), by ends: failures in a row and
     /// when the next try is due.
@@ -1582,6 +1626,7 @@ impl MixerGraph {
         // Unit tests run next to the user's hakod: its runtime dir is not theirs.
         let saved_cards = (!cfg!(test)).then(|| saved_cards_path(&naming));
         let saved_apps = (!cfg!(test)).then(|| saved_apps_path(&naming));
+        let saved_headroom = (!cfg!(test)).then(|| saved_headroom_path(&naming));
         Self {
             naming,
             latency,
@@ -1595,6 +1640,7 @@ impl MixerGraph {
             saved_apps,
             headroom: HashMap::new(),
             headroom_before: HashMap::new(),
+            saved_headroom,
             resume: None,
             link_failures: HashMap::new(),
             problems: Vec::new(),
@@ -2057,6 +2103,7 @@ impl MixerGraph {
         for key in left {
             self.restore_headroom(engine, &key);
         }
+        let mut changed = false;
         for (id, serial, input, open, before) in short {
             match headroom_pod(frames).and_then(|pod| engine.set_props(id, pod)) {
                 Ok(()) => {
@@ -2067,10 +2114,18 @@ impl MixerGraph {
                         }
                     }
                     self.headroom.insert(serial.clone(), frames);
-                    self.headroom_before.entry(serial).or_insert((id, before));
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        self.headroom_before.entry(serial)
+                    {
+                        e.insert((id, before));
+                        changed = true;
+                    }
                 }
                 Err(error) => problems.push(problem(&input, format!("headroom: {error:#}"))),
             }
+        }
+        if changed {
+            self.save_headroom();
         }
     }
 
@@ -2086,12 +2141,32 @@ impl MixerGraph {
                 .get(&id)
                 .is_some_and(|n| serial(n).as_deref() == Some(key))
         });
-        if !there {
-            return;
+        if there {
+            match headroom_pod(before).and_then(|pod| engine.set_props(id, pod)) {
+                Ok(()) => info!("mixer: capture device {id} back to {before} frames of headroom"),
+                Err(e) => {
+                    warn!("mixer: capture device {id} headroom back to {before}: {e:#}");
+                    self.headroom_before.insert(key.to_string(), (id, before));
+                }
+            }
         }
-        match headroom_pod(before).and_then(|pod| engine.set_props(id, pod)) {
-            Ok(()) => info!("mixer: capture device {id} back to {before} frames of headroom"),
-            Err(e) => warn!("mixer: capture device {id} headroom back to {before}: {e:#}"),
+        self.save_headroom();
+    }
+
+    /// Keep `headroom_before` for `restore_saved_headroom` after a crash;
+    /// gone once empty.
+    fn save_headroom(&self) {
+        let Some(path) = &self.saved_headroom else {
+            return;
+        };
+        let all: BTreeMap<&String, &(u32, u32)> = self.headroom_before.iter().collect();
+        let encoded = (!all.is_empty()).then(|| serde_json::to_string(&all));
+        let _records = records();
+        if let Err(e) = write_record(path, encoded) {
+            warn!(
+                "mixer: saving capture headroom to {}: {e:#}",
+                path.display()
+            );
         }
     }
 
@@ -3115,6 +3190,26 @@ mod tests {
         graph.moved.clear();
         graph.save_moved();
         assert!(!saved.exists(), "none moved: no file");
+    }
+
+    /// Capture devices' previous headroom is kept on disk while raised, for a
+    /// crashed run's successor to give back.
+    #[test]
+    fn headroom_before_is_kept_for_after_a_crash() {
+        let saved = std::env::temp_dir().join(format!(
+            "hako-test-x-mixer-headroom-{}.json",
+            std::process::id()
+        ));
+        let mut graph = MixerGraph::new(test_naming(), 256);
+        graph.saved_headroom = Some(saved.clone());
+        graph.headroom_before.insert("10".into(), (7, 32));
+        graph.save_headroom();
+        let kept: BTreeMap<String, (u32, u32)> =
+            read_record(&saved, |text| serde_json::from_str(text));
+        assert_eq!(kept, BTreeMap::from([("10".to_string(), (7, 32))]));
+        graph.headroom_before.clear();
+        graph.save_headroom();
+        assert!(!saved.exists(), "none raised: no file");
     }
 
     /// A device's headroom is given back once no source takes it.
