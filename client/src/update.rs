@@ -477,7 +477,7 @@ pub fn restart(bin: &Path, warn: Option<String>) -> std::io::Error {
 /// one may take its time. No `--retry`: curl cannot take back what a failed
 /// attempt already wrote to the pipe, so a retried body would follow it.
 fn curl(max: u64) -> Command {
-    let mut c = Command::new("curl");
+    let mut c = Command::new("/usr/bin/curl");
     c.args([
         "-fsSL",
         "--proto",
@@ -1003,6 +1003,7 @@ mod tests {
         assert!(copy_capped(&mut Command::new("yes"), 1 << 16, &mut file).is_err());
         assert_eq!(std::fs::metadata(&path).unwrap().len(), (1 << 16) + 1);
         std::fs::remove_file(&path).unwrap();
+        assert_eq!(curl(5).get_program(), "/usr/bin/curl");
         assert!(curl(5)
             .get_args()
             .collect::<Vec<_>>()

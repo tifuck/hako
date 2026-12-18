@@ -492,12 +492,13 @@ impl UsbDevice {
 
     /// HID SET_REPORT (Feature, report id 0) on interface `w_index`.
     pub fn hid_set_feature(&self, interface: u16, data: &mut [u8]) -> Result<()> {
+        let w_length = usb_ctrl_len(data)?;
         let mut ctrl = UsbdevfsCtrltransfer {
             b_request_type: 0x21, // CLASS | INTERFACE | OUT
             b_request: 0x09,      // SET_REPORT
             w_value: 0x0300,      // Feature report, id 0
             w_index: interface,
-            w_length: data.len() as u16,
+            w_length,
             timeout: 1000,
             data: data.as_mut_ptr() as *mut libc::c_void,
         };
@@ -521,12 +522,13 @@ impl UsbDevice {
     /// shorter than `data` is an error (OpenRazer `razer_get_usb_response`
     /// rejects any length but the full report too).
     pub fn hid_get_feature(&self, interface: u16, data: &mut [u8]) -> Result<()> {
+        let w_length = usb_ctrl_len(data)?;
         let mut ctrl = UsbdevfsCtrltransfer {
             b_request_type: 0xa1, // CLASS | INTERFACE | IN
             b_request: 0x01,      // GET_REPORT
             w_value: 0x0300,
             w_index: interface,
-            w_length: data.len() as u16,
+            w_length,
             timeout: 1000,
             data: data.as_mut_ptr() as *mut libc::c_void,
         };
@@ -551,6 +553,16 @@ impl UsbDevice {
         }
         Ok(())
     }
+}
+
+fn usb_ctrl_len(buf: &[u8]) -> Result<u16> {
+    u16::try_from(buf.len()).map_err(|_| {
+        anyhow::anyhow!(
+            "USB control buffer of {} bytes (at most {})",
+            buf.len(),
+            u16::MAX
+        )
+    })
 }
 
 impl Drop for UsbDevice {
@@ -632,6 +644,21 @@ mod tests {
         for e in [
             dev.set_feature(&mut big).unwrap_err(),
             dev.get_feature_len(&mut big).unwrap_err(),
+        ] {
+            assert!(format!("{e:#}").contains("at most"), "{e:#}");
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn oversized_usb_control_buffers_are_errors() {
+        let path = std::env::temp_dir().join(format!("hako-usbctrl-{}", std::process::id()));
+        std::fs::write(&path, []).unwrap();
+        let dev = UsbDevice::open(&path).unwrap();
+        let mut big = vec![0u8; usize::from(u16::MAX) + 1];
+        for e in [
+            dev.hid_set_feature(0, &mut big).unwrap_err(),
+            dev.hid_get_feature(0, &mut big).unwrap_err(),
         ] {
             assert!(format!("{e:#}").contains("at most"), "{e:#}");
         }
