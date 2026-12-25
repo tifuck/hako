@@ -307,10 +307,19 @@ unsafe extern "C" fn run(handle: *mut c_void, samples: c_ulong) {
         return;
     }
     // SAFETY: the host connected `n`-sample buffers; inputs may alias outputs
-    // (in-place), so copy with memmove semantics before taking the outputs.
+    // (in-place), so finish both copies before borrowing the distinct outputs.
     let (left, right) = unsafe {
-        std::ptr::copy(in_l, out_l, n);
-        std::ptr::copy(in_r, out_r, n);
+        if out_l == in_r {
+            // A block copy would overwrite the right input. Read both samples
+            // before either write, including when both channels are swapped.
+            for i in 0..n {
+                let pair = (*in_l.add(i), *in_r.add(i));
+                (*out_l.add(i), *out_r.add(i)) = pair;
+            }
+        } else {
+            std::ptr::copy(in_l, out_l, n);
+            std::ptr::copy(in_r, out_r, n);
+        }
         (
             std::slice::from_raw_parts_mut(out_l, n),
             std::slice::from_raw_parts_mut(out_r, n),
@@ -571,6 +580,34 @@ mod tests {
                 (poisoned - clean).abs() <= 0.02 * clean + 1e-4,
                 "{label}: {poisoned} vs {clean}"
             );
+        }
+    }
+
+    #[test]
+    fn cross_wired_ports_keep_both_input_channels() {
+        // Denoise passes samples through unchanged away from 48 kHz.
+        let desc = descriptors()
+            .iter()
+            .find(|d| unsafe { CStr::from_ptr(d.label) }.to_bytes() == b"denoise")
+            .unwrap();
+        const N: usize = ALIASED_BLOCK + 1;
+        for swap in [false, true] {
+            let mut l = [0.25; N];
+            let mut r = [-0.5; N];
+            let mut separate = [0.0; N];
+            let (in_l, in_r) = (l.as_mut_ptr(), r.as_mut_ptr());
+            let out_r = if swap { in_l } else { separate.as_mut_ptr() };
+            unsafe {
+                let handle = (desc.instantiate)(desc, 44100);
+                (desc.connect_port)(handle, 0, in_l);
+                (desc.connect_port)(handle, 1, in_r);
+                (desc.connect_port)(handle, 2, in_r);
+                (desc.connect_port)(handle, 3, out_r);
+                (desc.run)(handle, N as c_ulong);
+                (desc.cleanup)(handle);
+            }
+            assert_eq!(r, [0.25; N]);
+            assert_eq!(if swap { l } else { separate }, [-0.5; N]);
         }
     }
 

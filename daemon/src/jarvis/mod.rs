@@ -288,19 +288,10 @@ pub fn verify(text: &str, wake_word: &str) -> Option<String> {
 /// A spoken confirmation.
 pub fn is_yes(text: &str) -> bool {
     let w: Vec<String> = words(text).into_iter().map(|(s, ..)| s).collect();
-    let no = w.iter().any(|s| {
-        matches!(
-            s.as_str(),
-            "no" | "nope" | "dont" | "don't" | "cancel" | "stop"
-        )
-    });
-    let yes = w.iter().any(|s| {
-        matches!(
-            s.as_str(),
-            "yes" | "yeah" | "yep" | "yup" | "confirm" | "confirmed" | "sure"
-        )
-    }) || w.windows(2).any(|p| p[0] == "do" && p[1] == "it");
-    yes && !no
+    matches!(
+        w.join(" ").as_str(),
+        "yes" | "yeah" | "yep" | "yup" | "confirm" | "confirmed" | "sure" | "do it" | "yes do it"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -743,7 +734,18 @@ mod tests {
         for t in ["Yes.", "yeah", "Yes, do it", "do it", "confirm"] {
             assert!(is_yes(t), "{t}");
         }
-        for t in ["no", "nope, don't", "yes no", "maybe", "", "cancel that"] {
+        for t in [
+            "no",
+            "nope, don't",
+            "yes no",
+            "maybe",
+            "",
+            "cancel that",
+            "do not confirm",
+            "I am not sure",
+            "Don’t do it",
+            "yes, but not now",
+        ] {
             assert!(!is_yes(t), "{t}");
         }
     }

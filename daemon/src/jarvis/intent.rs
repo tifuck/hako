@@ -44,14 +44,16 @@ struct Words<'a> {
 impl<'a> Words<'a> {
     fn new(raw: &'a str) -> Self {
         let bytes = raw.as_bytes();
-        // A comma between digits ("1,600") is part of the number.
+        // Keep signs and fractions intact: an unsupported number must not
+        // become a different one ("1/2 hour" is not "2 hour").
         let sep = |i: usize, c: char| {
-            c.is_whitespace()
-                || matches!(c, ';' | '!' | '?' | '"' | '(' | ')' | '-' | '/')
-                || (c == ','
-                    && !(i > 0
-                        && bytes[i - 1].is_ascii_digit()
-                        && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)))
+            let before_digit = bytes.get(i + c.len_utf8()).is_some_and(u8::is_ascii_digit);
+            match c {
+                ';' | '!' | '?' | '"' | '(' | ')' => true,
+                '-' => !before_digit && i > 0 && !bytes[i - 1].is_ascii_whitespace(),
+                ',' | '/' => !(before_digit && i > 0 && bytes[i - 1].is_ascii_digit()),
+                _ => c.is_whitespace(),
+            }
         };
         let mut w = Vec::new();
         let mut spans = Vec::new();
@@ -61,10 +63,16 @@ impl<'a> Words<'a> {
                 if let Some(s) = start.take() {
                     let token = &raw[s..i];
                     let norm: String = token
-                        .trim_matches(|c: char| !c.is_alphanumeric() && c != '%')
+                        .trim_end_matches(|c: char| {
+                            !c.is_alphanumeric() && !matches!(c, '%' | '-' | '−')
+                        })
+                        .trim_start_matches(|c: char| {
+                            !c.is_alphanumeric() && !matches!(c, '%' | '-' | '−' | '.')
+                        })
                         .to_lowercase()
                         .chars()
                         .filter(|&c| c != ',')
+                        .map(|c| if c == '−' { '-' } else { c })
                         .collect();
                     if !norm.is_empty() {
                         w.push(norm);
@@ -240,8 +248,9 @@ fn unit_value(w: &str) -> Option<i64> {
 }
 
 fn digits(w: &str) -> Option<i64> {
-    let d = w.trim_end_matches('%');
-    (!d.is_empty() && d.len() <= 9 && d.bytes().all(|b| b.is_ascii_digit()))
+    let d = w.strip_suffix('%').unwrap_or(w);
+    let magnitude = d.strip_prefix('-').unwrap_or(d);
+    (!magnitude.is_empty() && magnitude.len() <= 9 && magnitude.bytes().all(|b| b.is_ascii_digit()))
         .then(|| d.parse().ok())
         .flatten()
 }
@@ -350,6 +359,11 @@ fn duration(w: &Words, at: usize) -> Option<(u32, usize)> {
                 }
             },
         };
+        // `number` also accepts percentages, which aren't durations.
+        let last = w.get(i + used - 1);
+        if last.ends_with('%') || matches!(last, "percent" | "cent") {
+            return None;
+        }
         let Some(unit) = time_unit(w.get(i + used)) else {
             i = start;
             break;
@@ -446,6 +460,18 @@ fn timer(w: &Words) -> Option<Action> {
     }
     let (seconds, at, used) = (0..w.len()).find_map(|i| duration(w, i).map(|(s, n)| (s, i, n)))?;
     let after = at + used;
+    // Don't skip an unsupported amount to pick up a later duration, or
+    // accept just the first part of a compound duration.
+    let amount = |s: &str| {
+        matches!(s, "-" | "minus" | "negative")
+            || s.contains(char::is_numeric)
+            || unit_value(s).is_some()
+    };
+    if w.w[..at].iter().any(|s| amount(s))
+        || amount(w.get(after + usize::from(w.get(after) == "and")))
+    {
+        return None;
+    }
     let label = match w.get(after) {
         "called" | "named" | "labelled" | "labeled" | "for" | "to" => Some(w.rest(after + 1)),
         _ => None,
@@ -728,11 +754,12 @@ fn battery(w: &Words) -> Option<Action> {
 fn volume(w: &Words, ctx: &Context) -> Option<Action> {
     let up = w.has(&["up", "louder", "raise", "increase"]);
     let down = w.has(&["down", "quieter", "softer", "lower", "decrease", "reduce"]);
-    let num = find_number(w);
     let had_volume = w.has(VOLUME);
-    if had_volume && w.has(&["max", "maximum", "full"]) {
-        return Some(Action::Volume { percent: 100 });
-    }
+    let num = find_number(w).or_else(|| {
+        w.w.iter()
+            .position(|s| had_volume && matches!(s.as_str(), "max" | "maximum" | "full"))
+            .map(|at| (100, at, 1))
+    });
     // Everything that is neither filler nor the number names the strip.
     const FILLER: &[&str] = &[
         "set", "turn", "put", "make", "change", "the", "of", "to", "at", "percent", "per", "cent",
@@ -870,6 +897,54 @@ mod tests {
         assert_eq!(d("ninety seconds"), Some(90));
         assert_eq!(d("two minutes and thirty seconds"), Some(150));
         assert_eq!(d("five"), None);
+    }
+
+    #[test]
+    fn signed_and_unsupported_numbers_are_not_split() {
+        assert_eq!(
+            ctx_parse("chatmix -50"),
+            Some(Action::ChatMix { balance: -50 })
+        );
+        for text in [
+            "timer for -5 minutes",
+            "timer for - 5 minutes",
+            "timer for −5 minutes",
+            "timer for minus five minutes",
+            "timer for .5 hours",
+            "timer for 5% minutes",
+            "timer for 5foo minutes",
+            "timer for 1/2 hour",
+            "timer for 3/4 hour",
+            "timer for 1 / 2 hour",
+            "timer for 1.5 hours 30 minutes",
+            "timer for 1 hour and -5 minutes",
+            "chatmix 1/2",
+        ] {
+            assert_eq!(ctx_parse(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn max_volume_respects_the_named_target() {
+        for text in [
+            "game volume max",
+            "set the volume of game to maximum",
+            "game volume full",
+        ] {
+            assert_eq!(
+                ctx_parse(text),
+                Some(Action::StripVolume {
+                    strip: "Game".into(),
+                    percent: 100,
+                }),
+                "{text:?}"
+            );
+        }
+        assert_eq!(ctx_parse("unknown volume max"), None);
+        assert_eq!(
+            ctx_parse("volume max"),
+            Some(Action::Volume { percent: 100 })
+        );
     }
 
     #[test]

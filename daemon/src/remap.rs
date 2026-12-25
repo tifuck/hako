@@ -3249,6 +3249,42 @@ mod tests {
         assert_eq!(keys(&mut m), [(4, 0x70007), (0, 0)]);
     }
 
+    #[test]
+    fn spoiling_a_block_chord_does_not_restore_a_disabled_modifier() {
+        use crate::hotkeys::HotkeyService;
+        use hako_core::hotkey::{HotkeyAction, HotkeyBinding, PassThrough, KEY_LEFTCTRL};
+        let block = HotkeyBinding {
+            pass: PassThrough::Block,
+            with_remaps: true,
+            ..HotkeyBinding::new("d", HotkeyAction::VoiceTranscribe, &[KEY_LEFTCTRL])
+        };
+        let svc = HotkeyService::with_bindings(vec![block]);
+        svc.set_active(BTreeSet::from([HotkeyAction::VoiceTranscribe]));
+        let hk = svc.link();
+        let t0 = Instant::now();
+        let off = RemapBinding {
+            mode: RemapMode::Disabled,
+            ..RemapBinding::tap(EvdevKey(KEY_LEFTCTRL), A)
+        };
+        let bindings = HashMap::from([(KEY_LEFTCTRL, off)]);
+        let info = NodeInfo {
+            product_ids: vec![1],
+            grabbed: true,
+            remapped: bindings.keys().copied().collect(),
+            ..NodeInfo::default()
+        };
+        hk.sync_nodes(BTreeMap::from([(3, info)]), t0);
+        let mut m = Mapper::default();
+        let owners = [(3, 0)];
+        let x = 45;
+        for (code, value) in [(KEY_LEFTCTRL, 1), (x, 1), (x, 0), (KEY_LEFTCTRL, 0)] {
+            let ev = InputEvent::new(EventType::KEY.0, code, value);
+            route(&mut m, Some(&hk), &owners, (0, Some(3)), &bindings, ev, t0);
+        }
+        assert_eq!(keys(&mut m), [(x, 1), (x, 0)]);
+        assert!(m.held.is_empty() && m.forwarded.is_empty());
+    }
+
     /// A Block hotkey's trigger is held back and its modifier released for
     /// apps; a key that is not the chord passes.
     #[test]

@@ -256,14 +256,8 @@ impl MixerService {
     /// Make `live` (a profile's layout) the live one, all or nothing, and
     /// wait for the graph to follow. On / off stays as it is: an off mixer
     /// keeps the layout for when it is turned on. Blocking.
-    pub fn set_live(&self, mut live: Scene) -> Result<MixerState, PatchError> {
-        // Checked as given: normalising would hide a bad trim or gain.
-        live.validate().map_err(PatchError::Invalid)?;
-        live.normalize();
-        self.edit(false, |file| {
-            file.live = live.clone();
-            Ok(())
-        })
+    pub fn set_live(&self, live: Scene) -> Result<MixerState, PatchError> {
+        self.edit(false, |file| file.replace_live(live.clone()))
     }
 
     /// Change the file (`later`: written by the next flush, a fader drag),

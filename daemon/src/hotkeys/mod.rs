@@ -22,6 +22,7 @@ use hako_core::hotkey::{
     HotkeysState, InputDeviceInfo, PassThrough,
 };
 use hako_core::protocol::AdapterEvent;
+use hako_core::remap::EvdevKey;
 use inputs::InputNode;
 use matcher::{is_mouse_button, Matcher, Node, NodeInfo, Verdict};
 use std::collections::{BTreeMap, BTreeSet};
@@ -543,16 +544,16 @@ fn status(
             .iter()
             .filter(|d| d.own().iter().any(|&p| b.scope.covers(d.vendor_id, p)))
         {
-            for k in b
-                .keys
+            for &code in d
+                .remapped
                 .iter()
-                .filter(|k| d.remapped.iter().any(|&r| same(r, k.0)))
+                .filter(|&&r| b.keys.iter().any(|k| same(r, k.0)))
             {
                 conflicts.push(HotkeyConflict::Remap {
                     device: d.name.clone(),
                     vendor_id: d.vendor_id,
                     product_id: d.pids[0],
-                    key: *k,
+                    key: EvdevKey(code),
                 });
             }
         }
@@ -687,8 +688,7 @@ fn session_locked(session: &mut Option<String>) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hako_core::hotkey::{HotkeyScope, KEY_LEFTCTRL, KEY_SPACE};
-    use hako_core::remap::EvdevKey;
+    use hako_core::hotkey::{HotkeyScope, KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_SPACE};
 
     fn input(node: Node, name: &str, pid: u16, readable: bool) -> InputNode {
         InputNode {
@@ -718,7 +718,7 @@ mod tests {
             vendor_id: 0x1532,
             pids: vec![0x026b],
             own: 1,
-            remapped: BTreeSet::from([97]), // Right Ctrl
+            remapped: BTreeSet::from([KEY_RIGHTCTRL]),
         };
         let desktop = [Shortcut {
             name: "Toggle Overview (KDE)".into(),
@@ -746,7 +746,7 @@ mod tests {
                     device: "Huntsman V2 TKL".into(),
                     vendor_id: 0x1532,
                     product_id: 0x026b,
-                    key: EvdevKey(KEY_LEFTCTRL),
+                    key: EvdevKey(KEY_RIGHTCTRL),
                 },
                 HotkeyConflict::Desktop {
                     shortcut: "Toggle Overview (KDE)".into()
@@ -768,6 +768,20 @@ mod tests {
             let s = status(&b, &active, &inputs, std::slice::from_ref(&huntsman), &[]);
             assert!(s.conflicts.is_empty(), "{b:?}");
         }
+
+        // Each physical remap needs its own "Keep hotkey" action.
+        let mut both = huntsman.clone();
+        both.remapped.insert(KEY_LEFTCTRL);
+        let s = status(&dictate, &active, &inputs, &[both], &[]);
+        assert_eq!(
+            s.conflicts,
+            [KEY_LEFTCTRL, KEY_RIGHTCTRL].map(|code| HotkeyConflict::Remap {
+                device: "Huntsman V2 TKL".into(),
+                vendor_id: 0x1532,
+                product_id: 0x026b,
+                key: EvdevKey(code),
+            })
+        );
 
         // Only the unreadable keyboard is in scope: CLI only.
         let laptop = HotkeyBinding {

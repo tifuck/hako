@@ -594,6 +594,8 @@ impl DaemonHub {
         if *applied {
             return;
         }
+        // The socket already accepts manual profile selections during discovery.
+        let _one_at_a_time = self.profiles.lock().await;
         let cfg = match load_app_config(&self.paths) {
             Ok(cfg) => cfg,
             Err(e) => {
@@ -605,7 +607,10 @@ impl DaemonHub {
         if let Some(name) = cfg.last_profile {
             if cfg.last_profile_modified {
                 info!("startup profile {name} skipped: settings were changed since it was applied");
-            } else if let Err(error) = self.apply_profile(&name, true).await {
+            } else if let Err(error) = self
+                .run_profile_work(self.apply_profile_locked(&name, true))
+                .await
+            {
                 warn!("apply last profile {name}: {error:#}");
                 self.push_error(format!("Startup profile {name}: {error:#}"));
             }
@@ -1043,12 +1048,7 @@ impl DaemonHub {
         let now = handle.snapshot();
         let landed = match result {
             Ok(_) => true,
-            Err(e) => {
-                Refused::code(e) == "busy"
-                    || keys
-                        .iter()
-                        .any(|k| before.get(k.as_str()) != now.settings.get(k.as_str()))
-            }
+            Err(e) => failed_write_landed(e, keys, before, &now.settings),
         };
         if landed {
             self.mark_profile_modified(keys, &now.controls).await;
@@ -1214,6 +1214,12 @@ impl DaemonHub {
                     // A device that failed (or a worker that does not answer)
                     // would make every later key wait out its own I/O.
                     Err(error) => {
+                        landed |= failed_write_landed(
+                            &error,
+                            &[key],
+                            &snap.settings,
+                            &h.snapshot().settings,
+                        );
                         failures.push(format!(
                             "{} {k}: {error:#} (its other settings were skipped)",
                             m.name
@@ -1446,6 +1452,19 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// A timeout can still land, and a driver may fail to persist an applied value.
+fn failed_write_landed(
+    error: &anyhow::Error,
+    keys: &[SettingKey],
+    before: &SettingsMap,
+    after: &SettingsMap,
+) -> bool {
+    Refused::code(error) == "busy"
+        || keys
+            .iter()
+            .any(|k| before.get(k.as_str()) != after.get(k.as_str()))
+}
+
 fn set_last_profile(paths: &ConfigPaths, name: &str) -> Result<()> {
     update_app_config(paths, |cfg| {
         cfg.last_profile = Some(name.to_string());
@@ -1469,11 +1488,42 @@ fn profile_layout(file: &MixerFile) -> Option<Scene> {
 /// its value instead of taking the serde default.
 fn overlay(current: &AppSettings, request: serde_json::Value) -> serde_json::Value {
     match (serde_json::to_value(current), request) {
-        (Ok(serde_json::Value::Object(mut merged)), serde_json::Value::Object(fields)) => {
+        (Ok(serde_json::Value::Object(mut merged)), serde_json::Value::Object(mut fields)) => {
+            if let Some(after) = fields.remove("topbar") {
+                let before = fields
+                    .remove("topbar_before")
+                    .unwrap_or_else(|| serde_json::json!({}));
+                merge_edits(&mut merged["topbar"], &before, after);
+            }
             merged.extend(fields);
             serde_json::Value::Object(merged)
         }
         (_, request) => request,
+    }
+}
+
+/// Keep concurrent edits to untouched fields. A colour missing from `after`
+/// is a reset only if this window actually saw the override in `before`.
+fn merge_edits(
+    current: &mut serde_json::Value,
+    before: &serde_json::Value,
+    after: serde_json::Value,
+) {
+    use serde_json::Value::Object;
+    match (current, before, after) {
+        (Object(saved), Object(old), Object(new)) => {
+            saved.retain(|k, _| !old.contains_key(k) || new.contains_key(k));
+            for (key, value) in new {
+                match (old.get(&key), saved.get_mut(&key)) {
+                    (Some(previous), _) if previous == &value => continue,
+                    (Some(previous), Some(existing)) => merge_edits(existing, previous, value),
+                    _ => {
+                        saved.insert(key, value);
+                    }
+                }
+            }
+        }
+        (saved, _, value) => *saved = value,
     }
 }
 
@@ -2100,6 +2150,22 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn startup_reads_the_profile_after_an_in_flight_selection() {
+        let hub = hub("startup-selection");
+        hub.save_profile("new").await.unwrap();
+        hub.save_profile("old").await.unwrap();
+        let busy = hub.profiles.lock().await;
+        let finish_selection = async {
+            set_last_profile(&hub.paths, "new").unwrap();
+            drop(busy);
+        };
+        tokio::join!(biased; hub.maybe_apply_last_profile(), finish_selection);
+        let cfg = load_app_config(&hub.paths).unwrap();
+        assert_eq!(cfg.last_profile.as_deref(), Some("new"));
+        close(hub);
+    }
+
+    #[tokio::test]
     async fn shutdown_waits_for_a_discovery_pass_that_then_opens_nothing() {
         let hub = hub("shutdown-pass");
         let pass = hub.discovering.lock().await;
@@ -2542,6 +2608,10 @@ pub(crate) mod tests {
             "{e}"
         );
         assert_eq!(h.snapshot().settings["dpi"], SettingValue::Int(400), "{e}");
+        assert_eq!(h.snapshot().settings["brightness"], SettingValue::Int(50));
+        let cfg = load_app_config(&hub.paths).unwrap();
+        assert_eq!(cfg.last_profile.as_deref(), Some("p"));
+        assert!(cfg.last_profile_modified);
         stop_all(&[h]).await;
         close(hub);
     }
@@ -2984,6 +3054,42 @@ pub(crate) mod tests {
             .await;
         assert_eq!(got.error.unwrap().code, "busy");
         let _ = std::fs::remove_dir_all(&hub.paths.root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn topbar_edits_keep_another_windows_readings_and_colours() {
+        let hub = hub("topbar-edits");
+        let mut before = hako_core::topbar::TopbarSettings::default();
+        before.colors.insert("cpu".into(), "#112233".into());
+        update_app_config(&hub.paths, |cfg| {
+            cfg.topbar = before.clone();
+            cfg.topbar.ai_plans = true;
+            cfg.topbar.colors.insert("gpu".into(), "#445566".into());
+            Ok(())
+        })
+        .unwrap();
+        let mut after = before.clone();
+        after.cpu = false;
+        after.colors.clear();
+        let got = hub
+            .handle(IpcRequest {
+                id: serde_json::json!(1),
+                method: Method::SetConfig,
+                params: serde_json::json!({"topbar_before": before, "topbar": after}),
+            })
+            .await;
+        assert!(got.error.is_none(), "{:?}", got.error);
+        let saved = load_app_config(&hub.paths).unwrap().topbar;
+        assert!(saved.ai_plans && !saved.cpu);
+        assert_eq!(saved.colors, [("gpu".into(), "#445566".into())].into());
+
+        // Clients without a baseline may still send a partial settings object.
+        let cfg = hub
+            .set_config(serde_json::json!({"topbar": {"colors": {}}}))
+            .unwrap();
+        assert!(cfg.topbar.ai_plans && !cfg.topbar.cpu);
+        assert!(cfg.topbar.colors.is_empty());
+        close(hub);
     }
 
     #[tokio::test(flavor = "multi_thread")]

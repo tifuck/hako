@@ -1431,7 +1431,7 @@ impl Machine {
             self.emit(i, piece);
         }
         let s = self.sessions.remove(i).expect("index is valid");
-        if !s.typed.is_empty() && s.cfg.output.method != OutputMethod::Clipboard {
+        if !s.typed.trim().is_empty() && s.cfg.output.method != OutputMethod::Clipboard {
             if s.cfg.output.trailing_space {
                 self.backend.output(Job::Text(ctx.clone(), " ".into()));
             }

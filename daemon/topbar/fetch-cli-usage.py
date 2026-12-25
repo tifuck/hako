@@ -513,39 +513,35 @@ def build_grok_payload(result):
     )
     used = grok_amount(first(config.get("used"), result.get("used")))
     period_type = optional_string(period.get("type"))
-    weekly_period = (
-        period_type is not None
-        and "WEEKLY" in period_type.upper()
-        and optional_string(period.get("end")) is not None
-    )
-    metered = monthly_limit is not None and monthly_limit > 0 and used is not None
+    kind = (period_type or "").upper()
+    monthly = "MONTH" in kind
+    end = optional_string(period.get("end"))
 
-    if is_percent(reported):
+    if reported is not None:
+        if not is_percent(reported):
+            raise SchemaError("No usable credit figure")
         percent = reported
-    elif reported is not None:
-        percent = None
-    elif weekly_period:
-        percent = 0
-    elif metered:
+    elif monthly_limit and used is not None:
+        # Monthly amounts do not reset at the end of a weekly window.
         percent = min(100, 100 * used / monthly_limit)
+        if not monthly:
+            end = None
+        monthly = True
+    elif end and (monthly or "WEEKLY" in kind):
+        return {
+            **failure("unavailable", "usage_unknown"),
+            "period_name": "monthly" if monthly else "weekly",
+            "weekly_reset_at": end,
+        }
     else:
-        percent = None
-    if percent is None:
-        if not (is_percent(reported) or weekly_period or metered):
-            return no_subscription_payload(result.get("subscription_tier"))
-        raise SchemaError("No usable credit figure")
+        return no_subscription_payload(result.get("subscription_tier"))
 
-    monthly = (period_type is not None and "MONTH" in period_type.upper()) or (
-        reported is None and metered
-    )
     return {
         "status": "ok",
         "available": True,
         "weekly_percent": percent,
-        "usage_reported": is_percent(reported),
-        "weekly_reset_at": optional_string(
-            period.get("end") or config.get("billingPeriodEnd")
-        ),
+        "usage_reported": reported is not None,
+        "weekly_reset_at": end or optional_string(config.get("billingPeriodEnd")),
         "period_type": period_type,
         "period_name": "monthly" if monthly else "weekly",
         "monthly_limit": monthly_limit,

@@ -128,8 +128,8 @@ impl OutputQueue {
             .spawn({
                 let (stop, gate, on_error) = (stop.clone(), gate.clone(), on_error.clone());
                 move || {
-                    // Sessions whose output failed: never erased (what was
-                    // typed is not known), only appended to.
+                    // We don't know what was typed after a failure. Allow
+                    // appends, but never erase or submit that session.
                     let mut failed = VecDeque::new();
                     for (epoch, job) in rx {
                         let session = job.session();
@@ -142,8 +142,9 @@ impl OutputQueue {
                         if stop.load(Ordering::Relaxed) {
                             return;
                         }
-                        let erase = matches!(job, Job::Erase(..));
-                        if stale() || erase && session.is_some_and(|s| failed.contains(&s)) {
+                        let needs_success = matches!(job, Job::Erase(..) | Job::Submit(..));
+                        if stale() || needs_success && session.is_some_and(|s| failed.contains(&s))
+                        {
                             continue;
                         }
                         if let Err(e) = exec(job, &stale) {
@@ -807,6 +808,10 @@ fn command(ctx: &Ctx, text: &str) -> Result<String> {
         bail!("{path} failed ({})", out.status);
     }
     let s = String::from_utf8(out.stdout).context("its output is not UTF-8")?;
+    // A trailing space is a separate job, not a transcript.
+    if ctx.out.auto_submit.is_some() && !text.trim().is_empty() && s.trim().is_empty() {
+        bail!("{path} produced no text to submit");
+    }
     Ok(s.trim_end_matches('\n').to_string())
 }
 
@@ -958,6 +963,10 @@ mod tests {
         };
         assert_eq!(command(&ctx("/usr/bin/rev"), "abc").unwrap(), "cba");
         assert!(command(&ctx("/usr/bin/false"), "abc").is_err());
+        let mut empty = ctx("/usr/bin/true");
+        assert_eq!(command(&empty, "abc").unwrap(), "");
+        empty.out.auto_submit = Some(SubmitKey::Enter);
+        assert!(command(&empty, "abc").is_err());
         // A failed command types nothing, not the transcript (an unknown
         // layout so a regression fails before it could type).
         let mut failing = ctx("/usr/bin/false");
@@ -1083,6 +1092,16 @@ mod tests {
         q.push(Job::Erase(ctx(Some(3)), 4));
         q.push(Job::Erase(ctx(Some(4)), 1));
         assert_eq!(ran(2), [text(Some(3), "fail"), Job::Erase(ctx(Some(4)), 1)]);
+        // A later append cannot make session 3 safe to submit.
+        let submit = |id| Job::Submit(ctx(Some(id)), SubmitKey::Enter);
+        q.push(text(Some(3), "tail"));
+        q.push(submit(3));
+        q.push(text(Some(4), "ok"));
+        q.push(submit(4));
+        assert_eq!(
+            ran(3),
+            [text(Some(3), "tail"), text(Some(4), "ok"), submit(4)]
+        );
         assert_eq!(
             *errors.lock().unwrap(),
             [(Some(3), "no clipboard".to_string())]

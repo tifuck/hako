@@ -670,7 +670,7 @@ fn check_sum(data: &[u8], want: &str) -> Result<()> {
 /// A pre-release identifier; numeric ones sort numerically and first, as in semver.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum PreId {
-    Num(u64),
+    Num(usize, String),
     Text(String),
 }
 
@@ -694,9 +694,16 @@ fn parse_version(s: &str) -> Option<(Vec<u64>, Option<Vec<PreId>>)> {
         None => None,
         Some(p) => Some(
             p.split('.')
-                .map(|id| match id.parse() {
-                    Ok(n) => Some(PreId::Num(n)),
-                    Err(_) => (!id.is_empty()).then(|| PreId::Text(id.into())),
+                .map(|id| {
+                    if id.is_empty() {
+                        None
+                    } else if id.bytes().all(|b| b.is_ascii_digit()) {
+                        // Numeric identifiers have no size limit. Compare by digit count first.
+                        let digits = id.trim_start_matches('0');
+                        Some(PreId::Num(digits.len(), digits.into()))
+                    } else {
+                        Some(PreId::Text(id.into()))
+                    }
                 })
                 .collect::<Option<_>>()?,
         ),
@@ -753,6 +760,11 @@ mod tests {
         assert!(newer("0.4.0-rc2", "0.4.0-rc1"));
         assert!(!newer("0.4.0-rc1", "0.4.0-rc2"));
         assert!(newer("0.4.0-rc.10", "0.4.0-rc.9"));
+        let huge = "0.4.0-rc.100000000000000000000";
+        let smaller = "0.4.0-rc.99999999999999999999";
+        assert!(newer(huge, smaller));
+        assert!(!newer(smaller, huge));
+        assert!(newer("0.4.0-rc.abc", huge));
         assert!(newer("0.4.0-rc.1", "0.4.0-rc"));
         assert!(newer("0.4.0-rc", "0.4.0-1"));
         assert!(!newer("0.4.0-", "0.3.0"));

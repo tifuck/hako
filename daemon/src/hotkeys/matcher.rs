@@ -108,6 +108,17 @@ impl Matcher {
 
     pub fn set_recording(&mut self, recording: bool) {
         self.recording = recording;
+        // Esc or another external stop can end dictation without a chord edge.
+        if !recording {
+            for (b, st) in &mut self.bindings {
+                if matches!(
+                    b.action,
+                    HotkeyAction::VoiceTranscribe | HotkeyAction::VoiceTranscribeAlt
+                ) {
+                    st.running = false;
+                }
+            }
+        }
     }
 
     /// The session is locked (logind `LockedHint`): nothing fires.
@@ -280,6 +291,14 @@ impl Matcher {
                 self.edges.push((b.action, HotkeyEdge::Discard));
             }
             for k in &h.keys {
+                // With "Both" the remap owns the release, not the raw key.
+                if self
+                    .nodes
+                    .get(&k.0)
+                    .is_some_and(|n| n.remapped.contains(&k.1))
+                {
+                    continue;
+                }
                 if self.swallowed.remove(k) {
                     v.press.push(*k);
                 }
@@ -364,7 +383,7 @@ impl Matcher {
                 continue;
             }
             let Some(h) = st.held.take() else { continue };
-            if h.spoiled || !h.started || b.action.is_momentary() {
+            if h.spoiled || !h.started || !st.running {
                 continue;
             }
             let long = now.saturating_duration_since(h.since);
@@ -632,6 +651,43 @@ mod tests {
             run(&mut m, &[press(500, KEY_ESC), release(900, KEY_ESC)]),
             [(VoiceCancel, Fire)]
         );
+    }
+
+    #[test]
+    fn ending_dictation_clears_its_latch_but_not_jarvis() {
+        let tap = [
+            press(0, CTRL),
+            press(5, SPACE),
+            release(95, SPACE),
+            release(100, CTRL),
+        ];
+        let listen = [press(0, X), release(90, X)];
+        for action in [VoiceTranscribe, HotkeyAction::VoiceTranscribeAlt] {
+            let mut m = matcher(&[
+                HotkeyBinding::new("d", action, &[CTRL, SPACE]),
+                HotkeyBinding::new("c", VoiceCancel, &[KEY_ESC]),
+                HotkeyBinding::new("j", JarvisListen, &[X]),
+            ]);
+            assert_eq!(run(&mut m, &listen), [(JarvisListen, Start)]);
+            assert_eq!(run(&mut m, &tap), [(action, Start)]);
+            m.set_recording(true);
+            assert_eq!(
+                run(&mut m, &[press(200, KEY_ESC), release(205, KEY_ESC)]),
+                [(VoiceCancel, Fire)]
+            );
+            m.set_recording(false);
+            assert_eq!(run(&mut m, &tap), [(action, Start)]);
+            assert_eq!(run(&mut m, &listen), [(JarvisListen, Stop)]);
+        }
+    }
+
+    #[test]
+    fn ending_dictation_while_held_silences_the_release() {
+        let mut m = matcher(&[binding(HotkeyMode::Hold, &[SPACE])]);
+        assert_eq!(run(&mut m, &[press(0, SPACE)]), [(VoiceTranscribe, Start)]);
+        m.set_recording(true);
+        m.set_recording(false);
+        assert!(run(&mut m, &[release(500, SPACE)]).is_empty());
     }
 
     #[test]

@@ -1010,10 +1010,15 @@ fn settings_patch(before: &AppSettings, after: &AppSettings) -> serde_json::Valu
         _ => serde_json::Map::new(),
     };
     let old = fields(before);
-    let changed: serde_json::Map<_, _> = fields(after)
+    let mut changed: serde_json::Map<_, _> = fields(after)
         .into_iter()
         .filter(|(k, v)| old.get(k) != Some(v))
         .collect();
+    // Older daemons replace the whole topbar. Send the baseline separately
+    // so newer ones can apply just the edited readings and colours.
+    if let Some(before) = old.get("topbar").filter(|_| changed.contains_key("topbar")) {
+        changed.insert("topbar_before".into(), before.clone());
+    }
     changed.into()
 }
 
@@ -1780,6 +1785,18 @@ mod tests {
         assert_eq!(
             settings_patch(&before, &after),
             serde_json::json!({ "theme": "light", "check_updates": false })
+        );
+    }
+
+    #[test]
+    fn topbar_edits_include_the_original_colours_even_on_reset() {
+        let mut before = AppSettings::default();
+        before.topbar.colors.insert("cpu".into(), "#112233".into());
+        let mut after = before.clone();
+        after.topbar.colors.clear();
+        assert_eq!(
+            settings_patch(&before, &after),
+            serde_json::json!({"topbar_before": before.topbar, "topbar": after.topbar})
         );
     }
 

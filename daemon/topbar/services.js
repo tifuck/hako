@@ -165,8 +165,7 @@ function readMemory() {
 }
 
 function readNetwork() {
-    let received = 0;
-    let transmitted = 0;
+    const interfaces = new Map();
     for (const line of readText('/proc/net/dev').split('\n').slice(2)) {
         const separator = line.indexOf(':');
         if (separator < 0)
@@ -177,10 +176,9 @@ function readNetwork() {
         const fields = line.slice(separator + 1).trim().split(/\s+/).map(Number);
         if (fields.length < 16 || fields.some(v => !Number.isFinite(v)))
             continue;
-        received += fields[0];
-        transmitted += fields[8];
+        interfaces.set(name, {received: fields[0], transmitted: fields[8]});
     }
-    return {received, transmitted, at: GLib.get_monotonic_time() / 1e6};
+    return {interfaces, at: GLib.get_monotonic_time() / 1e6};
 }
 
 function readDisk() {
@@ -260,6 +258,7 @@ class NvidiaStream {
         try {
             this._process = Gio.Subprocess.new([
                 NVIDIA_SMI,
+                '--id=0',
                 '--query-gpu=utilization.gpu,memory.used,memory.total,name',
                 '--format=csv,noheader,nounits',
                 `-lms=${SYSTEM_INTERVAL_SECONDS * 1000}`,
@@ -291,8 +290,6 @@ class NvidiaStream {
                 this._scheduleRestart();
                 return;
             }
-            // Multi-GPU machines print one line per card each interval;
-            // the first card wins.
             const sample = parseNvidiaLine(line);
             if (sample)
                 this._onSample(sample);
@@ -369,10 +366,16 @@ export class SystemSampler extends Emitter {
             const previous = this._previousNetwork;
             const elapsed = previous ? network.at - previous.at : 0;
             if (elapsed > 0) {
-                this.state.network = {
-                    down: Math.max(0, (network.received - previous.received) / elapsed),
-                    up: Math.max(0, (network.transmitted - previous.transmitted) / elapsed),
-                };
+                let received = 0;
+                let transmitted = 0;
+                for (const [name, current] of network.interfaces) {
+                    const before = previous.interfaces.get(name);
+                    if (!before)
+                        continue;
+                    received += Math.max(0, current.received - before.received);
+                    transmitted += Math.max(0, current.transmitted - before.transmitted);
+                }
+                this.state.network = {down: received / elapsed, up: transmitted / elapsed};
             }
             this._previousNetwork = network;
 
@@ -558,11 +561,12 @@ export class UsageService extends Emitter {
 
         // Reappear only on a validated plan; transient errors keep the
         // current visibility and cadence.
+        const hasPlan = !state.failed || state.payload.reason === 'usage_unknown';
         if (hidesProvider(state.payload) && !state.stale)
             state.inactive = true;
-        else if (!state.failed)
+        else if (hasPlan)
             state.inactive = false;
-        state.visible = !state.inactive && (state.visible || !state.failed);
+        state.visible = !state.inactive && (state.visible || hasPlan);
         state.nextDue = nowSeconds() +
             (state.inactive ? USAGE_INACTIVE_INTERVAL_SECONDS : USAGE_INTERVAL_SECONDS);
         this._watchLogin(provider, state.inactive);

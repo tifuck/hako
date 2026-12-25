@@ -80,11 +80,11 @@ function formatReset(iso) {
 
 function formatResetIn(iso) {
     const ms = Date.parse(iso ?? '') - Date.now();
-    if (!Number.isFinite(ms))
+    if (!Number.isFinite(ms) || ms <= 0)
         return null;
-    const hours = Math.max(0, Math.ceil(ms / 36e5));
-    if (hours === 0)
+    if (ms < 36e5)
         return 'resets in <1h';
+    const hours = Math.ceil(ms / 36e5);
     return hours < 48 ? 'resets in ' + hours + 'h' : 'resets in ' + Math.floor(hours / 24) + 'd ' + hours % 24 + 'h';
 }
 
@@ -887,7 +887,8 @@ export class Island {
         case 'grok':
             return [
                 joinParts(payload.period_name === 'monthly' ? 'Monthly' : 'Weekly', formatReset(payload.weekly_reset_at)),
-                payload.usage_reported === false ? 'New cycle, no usage reported yet' : null,
+                payload.usage_reported === false ? 'Calculated from credits' : null,
+                payload.reason === 'usage_unknown' ? 'Usage unknown' : null,
             ];
         case 'chatgpt': {
             const extra = payload.additional?.[0];
@@ -929,7 +930,7 @@ export class Island {
             if (capsule.actor.visible)
                 spoken.push(provider.label + ' ' + formatPercent(percent) + ' percent');
 
-            const lines = ok
+            const lines = ok || payload.reason === 'usage_unknown'
                 ? this._planDetails(provider.id, payload)
                 : ['Unavailable (' + (payload.reason ?? 'unknown') + ')'];
             const shown = lines.filter(Boolean);

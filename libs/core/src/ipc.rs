@@ -24,6 +24,8 @@ pub enum Method {
     DeleteProfile,
     ResetAudio,
     GetConfig,
+    /// Changed `AppSettings` fields. With `topbar_before`, only differences
+    /// from that snapshot apply, including individual colour removals.
     SetConfig,
     /// Refresh possible GNOME clock conflicts in `HubState::topbar`.
     CheckTopbar,

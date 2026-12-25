@@ -9,7 +9,7 @@
 use crate::ipc::AuxEffectChain;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -49,6 +49,10 @@ pub struct MixerFile {
     /// The layout being played and edited.
     #[serde(default)]
     pub live: Scene,
+    /// Live inputs whose fader was moved with a lone source's trim still
+    /// in place. Folding it later would change the fader's reference.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub retained_trims: BTreeSet<String>,
     /// Layouts saved by name before profiles carried the layout; the daemon
     /// turns them into profiles at start. Kept for older files and UIs.
     #[serde(default)]
@@ -64,6 +68,7 @@ impl Default for MixerFile {
             version: MIXER_VERSION,
             enabled: false,
             live: Scene::default(),
+            retained_trims: BTreeSet::new(),
             scenes: Vec::new(),
             line_in_moved: false,
         }
@@ -105,6 +110,17 @@ pub struct Input {
     /// The headset's ChatMix dial scales this input (`Game` / `Chat` side).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chatmix: Option<ChatMixSide>,
+}
+
+impl Input {
+    fn lone_trim(&self) -> Option<(&str, f32)> {
+        if let InputKind::Hardware { sources } = &self.kind {
+            if let [s] = sources.as_slice() {
+                return (s.trim_db != 0.0).then_some((&s.node, s.trim_db));
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -289,18 +305,49 @@ impl MixerFile {
     pub fn apply(&mut self, op: &MixerOp) -> Result<(), String> {
         let mut next = self.clone();
         next.apply_unchecked(op)?;
-        // Checked as given: normalising would hide a bad trim or gain.
         next.validate()?;
-        next.live.normalize();
+        if matches!(
+            op,
+            MixerOp::PutInput { .. } | MixerOp::ApplyScene { .. } | MixerOp::SetInputChain { .. }
+        ) {
+            next.normalize_live();
+        }
         *self = next;
         Ok(())
+    }
+
+    /// A profile supplies a new layout, not the live faders' references.
+    pub fn replace_live(&mut self, live: Scene) -> Result<(), String> {
+        let mut next = self.clone();
+        next.live = live;
+        next.retained_trims.clear();
+        next.validate()?;
+        next.normalize_live();
+        *self = next;
+        Ok(())
+    }
+
+    // Validate as given first: normalising would hide a bad trim or gain.
+    // Even a valid fold can grow the JSON (e.g. `true` to `false`).
+    fn normalize_live(&mut self) {
+        let raw = self.live.clone();
+        self.live.normalize_except(&self.retained_trims);
+        if self.live != raw && self.validate().is_err() {
+            self.live = raw;
+        }
     }
 
     fn apply_unchecked(&mut self, op: &MixerOp) -> Result<(), String> {
         let live = &mut self.live;
         match op {
             MixerOp::SetEnabled { on } => self.enabled = *on,
-            MixerOp::SetInputGain { input, gain_db } => live.input(input)?.gain_db = *gain_db,
+            MixerOp::SetInputGain { input, gain_db } => {
+                let strip = live.input(input)?;
+                if strip.lone_trim().is_some() {
+                    self.retained_trims.insert(input.clone());
+                }
+                strip.gain_db = *gain_db;
+            }
             MixerOp::SetInputMute { input, mute } => live.input(input)?.mute = *mute,
             MixerOp::SetInputSolo { input, solo } => live.input(input)?.solo = *solo,
             MixerOp::SetRoute { input, output, on } => {
@@ -317,7 +364,8 @@ impl MixerFile {
                 trim_db,
             } => {
                 live.balance_source(input, *source, *trim_db != 0.0)?
-                    .trim_db = *trim_db
+                    .trim_db = *trim_db;
+                self.retained_trims.remove(input);
             }
             MixerOp::SetSourceMute {
                 input,
@@ -341,11 +389,17 @@ impl MixerFile {
             MixerOp::SetOutputChain { output, chain } => live.output(output)?.chain = chain.clone(),
             MixerOp::PutInput { input } => {
                 match live.inputs.iter_mut().find(|i| i.id == input.id) {
-                    Some(slot) => *slot = input.clone(),
+                    Some(slot) => {
+                        if slot.lone_trim() != input.lone_trim() {
+                            self.retained_trims.remove(&input.id);
+                        }
+                        *slot = input.clone();
+                    }
                     None => live.inputs.push(input.clone()),
                 }
             }
             MixerOp::RemoveInput { input } => {
+                self.retained_trims.remove(input);
                 let before = live.inputs.len();
                 live.inputs.retain(|i| &i.id != input);
                 if live.inputs.len() == before {
@@ -389,6 +443,7 @@ impl MixerFile {
                 }
             }
             MixerOp::ApplyScene { name } => {
+                self.retained_trims.clear();
                 self.live = self
                     .scenes
                     .iter()
@@ -430,6 +485,16 @@ impl MixerFile {
                 .map_err(|e| format!("scene {:?}: {e}", s.name))?;
         }
         self.live.validate()?;
+        for id in &self.retained_trims {
+            if !self
+                .live
+                .inputs
+                .iter()
+                .any(|i| &i.id == id && i.lone_trim().is_some())
+            {
+                return Err(format!("no lone trim to retain on input {id:?}"));
+            }
+        }
         // Parts within their own limits can still add up past a frame.
         let size = serde_json::to_vec(self).map_or(usize::MAX, |json| json.len());
         if size > MAX_FILE_JSON {
@@ -448,6 +513,10 @@ impl Scene {
     /// strip sounds the same ([`crate::ipc::AuxEffectKind::level_shifted`]); a trim the
     /// fader or a stage cannot absorb stays on the source.
     pub fn normalize(&mut self) {
+        self.normalize_except(&BTreeSet::new());
+    }
+
+    fn normalize_except(&mut self, retained: &BTreeSet<String>) {
         for input in &mut self.inputs {
             let InputKind::Hardware { sources } = &mut input.kind else {
                 continue;
@@ -457,7 +526,7 @@ impl Scene {
             };
             input.mute |= std::mem::take(&mut source.mute);
             let trim = source.trim_db;
-            if trim == 0.0 || !trim.is_finite() {
+            if trim == 0.0 || !trim.is_finite() || retained.contains(&input.id) {
                 continue;
             }
             let gain = input.gain_db + trim;
@@ -789,11 +858,14 @@ fn read_mixer(paths: &crate::ConfigPaths) -> Result<(MixerFile, bool)> {
         bail!("{}: {e}", path.display());
     }
     let mut file = raw.clone();
-    file.live.normalize();
+    file.live.normalize_except(&file.retained_trims);
     for s in &mut file.scenes {
         s.scene.normalize();
     }
     let changed = file != raw;
+    if changed && file.validate().is_err() {
+        return Ok((raw, false));
+    }
     Ok((file, changed))
 }
 
@@ -1475,6 +1547,109 @@ mod tests {
         };
         assert_eq!(sources[1].trim_db, -3.0);
         assert_eq!(m.live.inputs[1].gain_db, 0.0);
+    }
+
+    fn temp_paths(name: &str) -> crate::ConfigPaths {
+        let root = std::env::temp_dir().join(format!("hako-mixer-{name}-{}", std::process::id()));
+        crate::ConfigPaths {
+            config_toml: root.join("config.toml"),
+            devices_dir: root.join("devices"),
+            profiles_dir: root.join("profiles"),
+            remaps_dir: root.join("remaps"),
+            root,
+        }
+    }
+
+    #[test]
+    fn a_fader_drag_keeps_the_retained_trim_across_reload() {
+        let paths = temp_paths("drag");
+        for (gain, trim, target) in [(-60.0, -24.0, -36.0), (10.0, 4.0, 8.0)] {
+            let mut m = sample();
+            m.live.inputs[0].gain_db = gain;
+            m.live.source("voice", 0).unwrap().trim_db = trim;
+            let set = MixerOp::SetInputGain {
+                input: "voice".into(),
+                gain_db: target,
+            };
+            m.apply(&set).unwrap();
+            assert_eq!(m.live.inputs[0].gain_db, target);
+            assert_eq!(m.live.source("voice", 0).unwrap().trim_db, trim);
+            let first = m.clone();
+            m.apply(&set).unwrap();
+            assert_eq!(m, first);
+            update_mixer(&paths, |file| {
+                *file = m;
+                Ok(())
+            })
+            .unwrap();
+            let mut loaded = load_mixer(&paths).unwrap();
+            assert_eq!(loaded, first);
+            loaded.apply(&set).unwrap();
+            assert_eq!(loaded, first);
+
+            // A rename keeps that reference; clearing the trim releases it.
+            let mut input = loaded.live.inputs[0].clone();
+            input.label = "Mic".into();
+            loaded.apply(&MixerOp::PutInput { input }).unwrap();
+            assert_eq!(loaded.live.inputs[0].gain_db, target);
+            loaded
+                .apply(&MixerOp::SetSourceTrim {
+                    input: "voice".into(),
+                    source: 0,
+                    trim_db: 0.0,
+                })
+                .unwrap();
+            assert!(loaded.retained_trims.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(paths.root);
+    }
+
+    #[test]
+    fn normalisation_cannot_grow_a_valid_file_past_the_size_limit() {
+        let mut m = sample();
+        m.live.inputs[0].mute = true;
+        m.live.source("voice", 0).unwrap().mute = true;
+        // Fill saved scenes up to the exact JSON limit. Folding the two
+        // mutes changes one `true` to `false`, adding one byte.
+        for n in 0..MAX_SCENES {
+            m.scenes.push(NamedScene {
+                name: format!("s{n}"),
+                scene: Scene {
+                    inputs: (0..MAX_INPUTS)
+                        .map(|i| hw(&format!("in{i}"), &["mic"; MAX_SOURCES], &[]))
+                        .collect(),
+                    outputs: Vec::new(),
+                },
+            });
+        }
+        let mut left = MAX_FILE_JSON - serde_json::to_vec(&m).unwrap().len();
+        for scene in &mut m.scenes {
+            for input in &mut scene.scene.inputs {
+                if let InputKind::Hardware { sources } = &mut input.kind {
+                    for source in sources {
+                        source.description = "x".repeat(left.min(MAX_DESCRIPTION));
+                        left -= source.description.len();
+                    }
+                }
+            }
+        }
+        assert_eq!(left, 0);
+        m.validate().unwrap();
+        let paths = temp_paths("limit");
+        paths.ensure().unwrap();
+        let text = toml::to_string_pretty(&m).unwrap();
+        std::fs::write(mixer_path(&paths), &text).unwrap();
+        assert!(load_mixer(&paths).unwrap() == m);
+        assert!(!normalize_mixer_file(&paths).unwrap());
+        assert!(std::fs::read_to_string(mixer_path(&paths)).unwrap() == text);
+        let mut edited = m.clone();
+        edited
+            .apply(&MixerOp::PutInput {
+                input: m.live.inputs[0].clone(),
+            })
+            .unwrap();
+        assert!(edited == m);
+        let _ = std::fs::remove_dir_all(paths.root);
     }
 
     #[test]

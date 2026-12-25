@@ -542,6 +542,13 @@ fn record(
     key: SettingKey,
     value: &SettingValue,
 ) {
+    // The DPI button changes the live stage, not the saved one. A DPI edit
+    // must target that same live stage when the profile is reopened.
+    if key == SettingKey::Dpi {
+        if let Some(active) = get_setting(settings, SettingKey::DpiStageActive) {
+            merge_setting(user, SettingKey::DpiStageActive, active.clone());
+        }
+    }
     let stages = key == SettingKey::DpiStageActive || STAGES.contains(&key);
     if stages {
         user.remove(SettingKey::Dpi.as_str());
@@ -1407,6 +1414,11 @@ fn parse_heartbeat(r: &[u8]) -> Option<(u8, bool)> {
     }
 }
 
+const DART_LIGHTING: [SettingKey; 6] = {
+    use SettingKey::*;
+    [Effect, Brightness, Speed, ColorR, ColorG, ColorB]
+};
+
 const DART_EFFECTS: [(&str, &str); 4] = [
     ("static", "Static"),
     ("breathing", "Breathing"),
@@ -1463,6 +1475,13 @@ fn dart_controls(
 /// Stages shown (`dpi_stage_count`, all five until chosen).
 fn dart_stage_count(s: &SettingsMap) -> u8 {
     int(s, SettingKey::DpiStageCount, 5).clamp(1, 5) as u8
+}
+
+fn dart_active_index(stage: i64, count: i64) -> Result<u8> {
+    if !(1..=count).contains(&stage) {
+        bail!("DPI stage {stage} is not enabled (1 to {count})");
+    }
+    Ok((stage - 1) as u8)
 }
 
 struct DartMouse {
@@ -1539,12 +1558,17 @@ impl DartMouse {
     /// whenever the heartbeat finds the mouse again.
     fn restore(&mut self) {
         let dpi = dart_parts(self.spec).0;
+        // Any lighting key sends the whole effect, once per LED.
+        let lighting = DART_LIGHTING
+            .into_iter()
+            .find(|&key| get_setting(&self.settings, key).is_some());
         let keys = [SettingKey::DpiStageCount]
             .into_iter()
             .chain(STAGES)
             .chain([SettingKey::DpiStageActive])
             .filter(|_| dpi)
-            .chain([SettingKey::ReportRate, SettingKey::Effect]);
+            .chain([SettingKey::ReportRate])
+            .chain(lighting);
         let mut errors = Vec::new();
         for key in keys {
             if get_setting(&self.settings, key).is_some() {
@@ -1620,14 +1644,6 @@ impl DartMouse {
         }
     }
 
-    /// Lighting goes out as several packets (one per LED).
-    fn is_lighting(key: SettingKey) -> bool {
-        !matches!(
-            key,
-            SettingKey::ReportRate | SettingKey::DpiStageActive | SettingKey::DpiStageCount
-        ) && !STAGES.contains(&key)
-    }
-
     fn apply(&mut self, key: SettingKey) -> Result<()> {
         if key == SettingKey::DpiStageCount {
             let n = dart_stage_count(&self.settings);
@@ -1650,7 +1666,8 @@ impl DartMouse {
             let hz = int(s, SettingKey::ReportRate, 1000);
             Some(dart_rate(hz).with_context(|| format!("unsupported rate {hz}"))?)
         } else if key == SettingKey::DpiStageActive {
-            Some(dart_active((int(s, key, 1) - 1).clamp(0, 4) as u8))
+            let stage = dart_active_index(int(s, key, 1), i64::from(dart_stage_count(s)))?;
+            Some(dart_active(stage))
         } else {
             STAGES
                 .iter()
@@ -1715,7 +1732,7 @@ impl DeviceAdapter for DartMouse {
         if let Err(mut e) = self.apply(key) {
             // The mouse kept its old value; so do the UI and the file.
             self.settings = before;
-            if Self::is_lighting(key) {
+            if DART_LIGHTING.contains(&key) {
                 // An LED written before the failure gets the old lighting back.
                 if let Err(re) = self.apply(key) {
                     e = anyhow::anyhow!(
@@ -1735,11 +1752,24 @@ impl DeviceAdapter for DartMouse {
         Ok(())
     }
 
-    /// Heartbeat every [`POLL`]; silence means the mouse is off or asleep.
     fn set_many(&mut self, values: &[(SettingKey, SettingValue)]) -> Result<()> {
+        // The worker checked the active stage against the old mask. Check
+        // the requested pair before applying even unrelated settings.
+        let requested = |key| {
+            values
+                .iter()
+                .find(|(k, _)| *k == key)
+                .and_then(|(_, v)| v.as_int())
+        };
+        if let Some(active) = requested(SettingKey::DpiStageActive) {
+            let count = requested(SettingKey::DpiStageCount)
+                .unwrap_or_else(|| i64::from(dart_stage_count(&self.settings)));
+            dart_active_index(active, count)?;
+        }
         crate::drivers::set_colors(self, values, |a| vec![&mut a.settings])
     }
 
+    /// Heartbeat every [`POLL`]; silence means the mouse is off or asleep.
     fn tick(&mut self) -> Result<()> {
         let Some(dev) = self.dev.as_mut() else {
             return Ok(());
@@ -2550,6 +2580,95 @@ mod tests {
         assert!(!d.saving());
         let err = d.save().unwrap_err();
         assert!(err.to_string().contains("Haste Wireless"), "{err}");
+    }
+
+    #[test]
+    fn dpi_edit_after_button_press_saves_the_live_stage() {
+        use SettingKey::*;
+        let int = SettingValue::Int;
+        let mut m = universal_on(None, &std::env::temp_dir());
+        record(&mut m.user, &mut m.settings, DpiStageActive, &int(1));
+        record(&mut m.user, &mut m.settings, Dpi, &int(400));
+        m.event(&[0xfb, 0x08, 1, 15, 0]); // Stage 2, 800 DPI.
+        assert_eq!(get_setting(&m.user, DpiStageActive), Some(&int(1)));
+        record(&mut m.user, &mut m.settings, Dpi, &int(1200));
+        for s in [&m.user, &m.settings] {
+            assert_eq!(get_setting(s, DpiStageActive), Some(&int(2)));
+            assert_eq!(get_setting(s, DpiStage1), Some(&int(400)));
+            assert_eq!(get_setting(s, DpiStage2), Some(&int(1200)));
+            assert_eq!(get_setting(s, Dpi), Some(&int(1200)));
+        }
+    }
+
+    fn dart_on_file(name: &str) -> DartMouse {
+        let root = std::env::temp_dir().join(format!("hako-dart-{name}-{}", std::process::id()));
+        let m = universal_on(None, &root);
+        m.paths.ensure().unwrap();
+        let node = root.join("hidraw");
+        std::fs::write(&node, []).unwrap();
+        DartMouse {
+            spec: &DART,
+            id: DeviceId {
+                vendor_id: DART.vid,
+                product_id: DART.pids[0],
+                instance: "fake".into(),
+            },
+            dev: Some(HidrawDevice::open(&node).unwrap()),
+            settings: SettingsMap::new(),
+            battery: m.battery,
+            last_poll: None,
+            last_error: None,
+            paths: m.paths,
+        }
+    }
+
+    #[test]
+    fn dart_restores_lighting_once_without_an_explicit_effect() {
+        use SettingKey::*;
+        let mut m = dart_on_file("restore");
+        let node = m.paths.root.join("hidraw");
+        m.restore();
+        assert!(std::fs::read(&node).unwrap().is_empty());
+        merge_setting(&mut m.settings, Brightness, SettingValue::Int(25));
+        m.restore();
+        let packets = std::fs::read(&node).unwrap();
+        assert_eq!(packets.len(), 2 * 65);
+        assert_eq!((packets[11], packets[65 + 11]), (25, 25));
+        merge_setting(&mut m.settings, ColorR, SettingValue::Int(42));
+        m.restore();
+        let packets = std::fs::read(&node).unwrap();
+        assert_eq!(packets.len(), 4 * 65);
+        assert_eq!(packets[2 * 65 + 5], 42);
+        std::fs::remove_dir_all(m.paths.root).unwrap();
+    }
+
+    #[test]
+    fn dart_checks_the_final_stage_mask_before_writing() {
+        use SettingKey::*;
+        let int = SettingValue::Int;
+        let mut m = dart_on_file("stages");
+        let node = m.paths.root.join("hidraw");
+        merge_setting(&mut m.settings, DpiStageCount, int(5));
+        merge_setting(&mut m.settings, DpiStageActive, int(5));
+        let before = m.settings.clone();
+        let mut pair = [(DpiStageCount, int(2)), (DpiStageActive, int(5))];
+        for _ in 0..2 {
+            assert!(m
+                .set_many(&[(ReportRate, int(500)), pair[0].clone(), pair[1].clone()])
+                .is_err());
+            assert_eq!(m.settings, before);
+            assert!(std::fs::read(&node).unwrap().is_empty());
+            pair.reverse();
+        }
+        m.set(DpiStageCount, int(2)).unwrap();
+        assert_eq!(get_setting(&m.settings, DpiStageActive), Some(&int(2)));
+        let packets = std::fs::read(&node).unwrap();
+        assert!(m.set(DpiStageActive, int(3)).is_err());
+        assert_eq!(std::fs::read(&node).unwrap(), packets);
+        m.set_many(&[(DpiStageCount, int(1)), (DpiStageActive, int(1))])
+            .unwrap();
+        assert_eq!(get_setting(&m.settings, DpiStageActive), Some(&int(1)));
+        std::fs::remove_dir_all(m.paths.root).unwrap();
     }
 
     #[test]
