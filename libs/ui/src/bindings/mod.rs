@@ -47,8 +47,11 @@ impl Cx<'_> {
     fn marks(&self) -> Vec<(u16, KeyMark)> {
         self.hotkeys
             .state()
-            .map(|s| &s.file)
-            .map(|f| hotkeys::key_marks(f, self.d.id.vendor_id, self.d.id.product_id))
+            .map(|s| {
+                hotkeys::device_marks(&s.file, self.d.id.vendor_id, self.d.id.product_id, |b| {
+                    self.hotkeys.active(b)
+                })
+            })
             .unwrap_or_default()
     }
 
@@ -136,9 +139,9 @@ fn source_name(cx: &Cx, key: EvdevKey) -> String {
 pub fn mode_color(mode: RemapMode) -> Color32 {
     match mode {
         RemapMode::Tap => theme::pal().accent,
-        RemapMode::Turbo | RemapMode::Toggle => theme::MODE_REPEAT,
-        RemapMode::Macro => theme::MODE_MACRO,
-        RemapMode::Disabled => theme::MODE_OFF,
+        RemapMode::Turbo | RemapMode::Toggle => pal().ink(theme::MODE_REPEAT),
+        RemapMode::Macro => pal().ink(theme::MODE_MACRO),
+        RemapMode::Disabled => pal().ink(theme::MODE_OFF),
     }
 }
 
@@ -257,7 +260,7 @@ fn highlighted(ui: &Ui) -> Option<String> {
     })
 }
 
-/// Every app hotkey that can fire from this device, with a link to its
+/// Every app hotkey configured for this device, with a link to its
 /// page and its remap conflicts here.
 fn hotkey_strip(ui: &mut Ui, cx: &mut Cx) {
     let (v, p) = (cx.d.id.vendor_id, cx.d.id.product_id);
@@ -273,22 +276,19 @@ fn hotkey_strip(ui: &mut Ui, cx: &mut Cx) {
         ui,
         "Hotkeys",
         |ui| {
-            widgets::hint(ui, "App actions these keys fire on this device");
+            widgets::hint(ui, "App actions assigned to this device");
         },
         |ui| {
             for b in &list {
                 ui.push_id(&b.id, |ui| {
                     ui.horizontal(|ui| {
                         ui.set_min_height(theme::CONTROL_H);
-                        let color = if b.enabled {
-                            theme::HOTKEY
-                        } else {
-                            pal().text_faint
-                        };
-                        hotkeys::chord_caps(ui, &b.keys, b.exact_side, color);
+                        let active = cx.hotkeys.active(b);
+                        hotkeys::chord_caps(ui, &b.keys, b.exact_side, hotkeys::color(active));
                         ui.label(egui::RichText::new(hotkeys::summary(b)).color(pal().text));
-                        if !b.enabled {
-                            widgets::pill(ui, "Off", pal().text_faint);
+                        if !active {
+                            let status = if b.enabled { "Inactive" } else { "Off" };
+                            widgets::pill(ui, status, pal().text_faint);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let link = egui::Link::new(
@@ -330,6 +330,13 @@ fn page(ui: &mut Ui, cx: &mut Cx) {
         .map(EvdevKey);
     if let Some(k) = detected(cx.remaps) {
         selected = Some(k);
+    }
+    if matches!(
+        cx.remaps.capturing,
+        Some(CaptureRole::Source | CaptureRole::Target)
+    ) {
+        capture_prompt(ui.ctx(), cx);
+        ui.disable();
     }
 
     let layout_id = egui::Id::new(("bind_layout", cx.d.id.key()));
@@ -422,14 +429,10 @@ fn toolbar(ui: &mut Ui, cx: &mut Cx, layout: Option<&mut Layout>, layout_id: egu
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if cx.remaps.capturing == Some(CaptureRole::Source) {
-                if ui.button("Cancel").clicked() {
-                    cx.cancel_capture(false);
-                }
-            } else if ui
+            if ui
                 .button("Detect…")
                 .on_hover_text(
-                    "Press a key or button on the device to select it, including ones not drawn here",
+                    "Press a key or button on this device, even one not drawn here. The next press sets its output immediately. Esc cancels.",
                 )
                 .clicked()
             {
@@ -459,10 +462,10 @@ fn legend(ui: &mut Ui) {
         ui.spacing_mut().item_spacing.x = 6.0;
         for (label, color) in [
             ("Remap", theme::pal().accent),
-            ("Repeat", theme::MODE_REPEAT),
-            ("Macro", theme::MODE_MACRO),
-            ("Disabled", theme::MODE_OFF),
-            ("Hotkey", theme::HOTKEY),
+            ("Repeat", pal().ink(theme::MODE_REPEAT)),
+            ("Macro", pal().ink(theme::MODE_MACRO)),
+            ("Disabled", pal().ink(theme::MODE_OFF)),
+            ("Hotkey", pal().hotkey),
         ] {
             let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
             ui.painter().rect_filled(r, 2.0, color);
@@ -481,6 +484,7 @@ pub(crate) fn keycap_chip(ui: &mut Ui, text: &str, color: Color32) -> egui::Resp
         ui.fonts(|f| f.layout_no_wrap(text.into(), egui::FontId::proportional(12.0), color));
     let size = vec2((galley.size().x + 16.0).max(30.0), 24.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), text));
     let p = ui.painter();
     p.rect_filled(rect.translate(vec2(0.0, 1.5)), 6.0, theme::pal().key_side);
     p.rect_filled(rect, 6.0, theme::pal().key_top);
@@ -608,33 +612,55 @@ fn teach(ui: &mut Ui) {
     }
 }
 
-/// Banner over the illustration while the daemon waits for a source press.
-fn detect_overlay(ui: &Ui, area: Rect, what: &str) {
-    let t = ui.input(|i| i.time) as f32;
-    ui.ctx().request_repaint();
-    let p = ui.painter_at(area);
-    p.rect_filled(area, 16.0, theme::pal().stage.gamma_multiply(0.82));
-    let pulse = 0.5 + 0.5 * (t * 3.0).sin();
-    p.circle_stroke(
-        area.center() - vec2(0.0, 26.0),
-        10.0 + 8.0 * pulse,
-        Stroke::new(1.5_f32, pal().accent.gamma_multiply(1.0 - pulse)),
-    );
-    p.circle_filled(area.center() - vec2(0.0, 26.0), 6.0, pal().accent);
-    p.text(
-        area.center() + vec2(0.0, 8.0),
-        egui::Align2::CENTER_CENTER,
-        format!("Press the {what} you want to change"),
-        egui::FontId::proportional(17.0),
-        pal().text,
-    );
-    p.text(
-        area.center() + vec2(0.0, 32.0),
-        egui::Align2::CENTER_CENTER,
-        "Esc cancels",
-        egui::FontId::proportional(12.0),
-        pal().text_muted,
-    );
+/// Detect advances straight to target capture. Keep the prompt above the
+/// scroll area, even when the selected mode has no output row.
+fn capture_prompt(ctx: &egui::Context, cx: &mut Cx) {
+    let mouse = cx.d.kind == DeviceKind::Mouse;
+    let target = cx.remaps.capturing == Some(CaptureRole::Target);
+    let modal = egui::Modal::new(egui::Id::new("bind_capture")).show(ctx, |ui| {
+        ui.set_width(400.0);
+        let title = if target {
+            detected(cx.remaps).map_or_else(
+                || "Choose output".to_string(),
+                |key| format!("Choose output for {}", source_name(cx, key)),
+            )
+        } else if mouse {
+            "Press the button you want to change".into()
+        } else {
+            "Press the key you want to change".into()
+        };
+        ui.label(
+            egui::RichText::new(title)
+                .size(17.0)
+                .strong()
+                .color(pal().text),
+        );
+        ui.add_space(theme::SPACE_SM);
+        ui.label(if target {
+            "The next key or button you press sets the output immediately."
+        } else {
+            "The press after that sets the output immediately."
+        });
+        ui.add_space(theme::SPACE_MD);
+        if mouse && target {
+            // This mouse's primary press reaches the daemon before a UI click.
+            ui.colored_label(pal().warn, "Clicking with this mouse sets the output.");
+            ui.horizontal(|ui| {
+                keycap_chip(ui, "Esc", pal().text);
+                ui.label("Cancel");
+            });
+            false
+        } else {
+            widgets::hint(ui, "Esc cancels");
+            widgets::button(ui, "Cancel").clicked()
+        }
+    });
+    if modal.inner
+        || modal.should_close()
+        || ctx.input(|i| !i.focused || i.viewport().minimized == Some(true))
+    {
+        cx.cancel_capture(false);
+    }
 }
 
 /// Small arrow pointing along `dir` (the bundled fonts have no arrow glyphs).
@@ -678,8 +704,8 @@ mod tests {
     use hako_core::remap::{MacroStep, RemapBinding};
     use hako_core::DeviceId;
 
-    fn run(bindings: Vec<RemapBinding>, source: EvdevKey, action: Action) -> Vec<UiCommand> {
-        let d = DeviceSnapshot {
+    fn keyboard() -> DeviceSnapshot {
+        DeviceSnapshot {
             id: DeviceId {
                 vendor_id: 1,
                 product_id: 2,
@@ -692,7 +718,88 @@ mod tests {
             settings: Default::default(),
             controls: Vec::new(),
             last_error: None,
+        }
+    }
+
+    #[test]
+    fn mouse_target_shows_escape_instead_of_an_unsafe_cancel_click() {
+        use egui_kittest::kittest::Queryable;
+        let mut mouse = keyboard();
+        mouse.kind = DeviceKind::Mouse;
+        let remaps = DeviceRemaps {
+            capturing: Some(CaptureRole::Target),
+            capture_source: Some(EvdevKey::BTN_SIDE),
+            ..Default::default()
         };
+        let mut h = egui_kittest::Harness::builder().build_state(
+            |ctx, out: &mut Vec<UiCommand>| {
+                capture_prompt(
+                    ctx,
+                    &mut Cx {
+                        d: &mouse,
+                        remaps: &remaps,
+                        hotkeys: &mut HotkeysUi::default(),
+                        out,
+                        open_voice: None,
+                    },
+                );
+            },
+            Vec::new(),
+        );
+        h.run_steps(3);
+        h.get_by_label("Clicking with this mouse sets the output.");
+        assert!(h
+            .query_by_role_and_label(egui::accesskit::Role::Button, "Cancel")
+            .is_none());
+        h.press_key(egui::Key::Escape);
+        h.run_steps(3);
+        assert!(matches!(
+            h.state().as_slice(),
+            [UiCommand::CancelCapture { keep: false, .. }]
+        ));
+    }
+
+    #[test]
+    fn detect_keeps_one_cancel_visible_even_without_a_target_row() {
+        use egui_kittest::kittest::Queryable;
+        let remaps = DeviceRemaps {
+            capturing: Some(CaptureRole::Source),
+            ..Default::default()
+        };
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([900.0, 480.0])
+            .build_state(
+                |ctx, (r, out)| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        keyboard_page(ui, &keyboard(), r, &mut HotkeysUi::default(), out);
+                    });
+                },
+                (remaps, Vec::new()),
+            );
+        h.run_steps(3);
+        h.get_by_label("Press the key you want to change");
+        let r = &mut h.state_mut().0;
+        r.capturing = Some(CaptureRole::Target);
+        r.capture_source = Some(EvdevKey(30));
+        h.run_steps(3);
+        h.get_by_label("Choose output for A");
+        h.get_by_label("Cancel").click();
+        h.run_steps(3);
+        assert!(matches!(
+            h.state().1.as_slice(),
+            [UiCommand::CancelCapture { keep: false, .. }]
+        ));
+        h.state_mut().1.clear();
+        h.input_mut().focused = false;
+        h.run_steps(1);
+        assert!(matches!(
+            h.state().1.as_slice(),
+            [UiCommand::CancelCapture { keep: false, .. }]
+        ));
+    }
+
+    fn run(bindings: Vec<RemapBinding>, source: EvdevKey, action: Action) -> Vec<UiCommand> {
+        let d = keyboard();
         let remaps = DeviceRemaps {
             bindings,
             ..Default::default()
@@ -708,6 +815,42 @@ mod tests {
         };
         assign(&egui::Context::default(), &mut cx, source, action);
         out
+    }
+
+    #[test]
+    fn inactive_hotkey_stays_editable_but_does_not_mask_a_live_chord() {
+        use hako_core::hotkey::{
+            HotkeyBinding, HotkeySource, HotkeyStatus, HotkeysState, KEY_LEFTCTRL, KEY_SPACE,
+        };
+        let mut state = HotkeysState::default();
+        state.status.push(HotkeyStatus {
+            id: "dictate".into(),
+            active: false,
+            source: HotkeySource::Evdev,
+            devices: vec![],
+            problems: vec![],
+            conflicts: vec![],
+        });
+        state.file.bindings.push(HotkeyBinding::new(
+            "jarvis",
+            HotkeyAction::JarvisListen,
+            &[KEY_LEFTCTRL, 30],
+        ));
+        let mut hotkeys = HotkeysUi::default();
+        hotkeys.receive(state);
+        hotkeys.sync(false);
+        let cx = Cx {
+            d: &keyboard(),
+            remaps: &DeviceRemaps::default(),
+            hotkeys: &mut hotkeys,
+            out: &mut Vec::new(),
+            open_voice: None,
+        };
+        let marks = cx.marks();
+        let mark = |code| &marks.iter().find(|(key, _)| *key == code).unwrap().1;
+        assert!(!mark(KEY_SPACE).active);
+        assert_eq!(mark(KEY_LEFTCTRL).binding, "jarvis");
+        assert!(cx.hotkeys.file().is_some());
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use crate::theme::{self, pal};
 use crate::widgets;
+use egui::collapsing_header::CollapsingState;
 use egui::{pos2, vec2, Rect, Sense, Stroke, Ui};
 use hako_core::fx::FxChoice;
 use hako_core::ipc::{
@@ -31,14 +32,18 @@ pub fn chain_editor(ui: &mut Ui, chain: &mut AuxEffectChain) -> bool {
         });
     }
 
+    let stage_open = ui.make_persistent_id("stage_open");
+    let stage_state = |ui: &Ui, id: &str| {
+        CollapsingState::load_with_default_open(ui.ctx(), stage_open.with(id), false)
+    };
     let count = chain.effects.len();
     for (index, effect) in chain.effects.iter_mut().enumerate() {
         let row = ui.push_id(effect.id.clone(), |ui| {
             stage_row(
                 ui,
+                stage_state(ui, &effect.id),
                 effect,
-                index,
-                count,
+                (index, count),
                 &mut commit,
                 &mut moved,
                 &mut removed,
@@ -89,12 +94,9 @@ pub fn chain_editor(ui: &mut Ui, chain: &mut AuxEffectChain) -> bool {
                 }
                 if ui.button(kind.label()).clicked() {
                     let id = next_id(chain, kind.id_prefix());
-                    egui::collapsing_header::CollapsingState::load_with_default_open(
-                        ui.ctx(),
-                        ui.make_persistent_id(("stage_open", &id)),
-                        true,
-                    )
-                    .store(ui.ctx());
+                    let mut state = stage_state(ui, &id);
+                    state.set_open(true);
+                    state.store(ui.ctx());
                     chain.effects.push(AuxEffect {
                         id,
                         enabled: true,
@@ -164,16 +166,13 @@ fn summary(kind: &AuxEffectKind) -> String {
 /// animated expandable editor. Returns the header response for drop targeting.
 fn stage_row(
     ui: &mut Ui,
+    mut state: CollapsingState,
     effect: &mut AuxEffect,
-    index: usize,
-    count: usize,
+    (index, count): (usize, usize),
     commit: &mut bool,
     moved: &mut Option<(usize, usize)>,
     removed: &mut Option<usize>,
 ) -> egui::Response {
-    let open_id = ui.make_persistent_id(("stage_open", &effect.id));
-    let mut state =
-        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), open_id, false);
     let openness = state.openness(ui.ctx());
 
     let frame = egui::Frame::new()
@@ -186,7 +185,7 @@ fn stage_row(
             1.0_f32,
             pal().border.lerp_to_gamma(pal().border_hi, openness),
         ))
-        .corner_radius(10.0)
+        .corner_radius(theme::INSET_RADIUS)
         .inner_margin(egui::Margin::symmetric(10, 8));
     let resp = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -279,12 +278,12 @@ fn stage_row(
             title.response
         });
         // Clicking the title opens the editor too.
-        if header
+        let title = header
             .inner
             .interact(Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-        {
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        widgets::feedback(ui, &title, title.rect, 4.0);
+        if title.clicked() {
             state.toggle(ui);
         }
 
@@ -579,7 +578,7 @@ fn curve(ui: &mut Ui, f: impl Fn(f32) -> f32, threshold: f32) {
 // ── Equalizer ────────────────────────────────────────────────────
 
 const FS: f32 = 48_000.0;
-const EQ_RANGE_DB: f32 = 18.0;
+const EQ_RANGE_DB: f32 = 24.0;
 
 /// RBJ cookbook biquad magnitude in dB at `f` Hz.
 pub fn band_db(band: &EqBand, f: f32) -> f32 {
@@ -656,7 +655,7 @@ fn x_to_freq(x: f32, r: Rect) -> f32 {
 fn eq_graph(ui: &mut Ui, bands: &mut [EqBand]) -> bool {
     let size = vec2(ui.available_width(), 190.0);
     let (outer, _) = ui.allocate_exact_size(size, Sense::hover());
-    let r = outer.shrink2(vec2(12.0, 14.0));
+    let r = Rect::from_min_max(outer.min + vec2(52.0, 14.0), outer.max - vec2(12.0, 24.0));
     let p = ui.painter_at(outer);
     p.rect_filled(outer, 8.0, theme::pal().bg);
     let y_of = |db: f32| {
@@ -686,16 +685,26 @@ fn eq_graph(ui: &mut Ui, bands: &mut [EqBand]) -> bool {
             pal().text_faint,
         );
     }
-    for db in [-12.0, -6.0, 6.0, 12.0] {
+    for step in -4..=4 {
+        let db = EQ_RANGE_DB * step as f32 / 4.0;
+        let y = y_of(db);
+        let (label, color) = if step == 0 {
+            ("0 dB".to_string(), pal().border_hi)
+        } else {
+            (format!("{db:+.0} dB"), pal().border)
+        };
         p.line_segment(
-            [pos2(r.left(), y_of(db)), pos2(r.right(), y_of(db))],
-            Stroke::new(1.0_f32, pal().border),
+            [pos2(r.left(), y), pos2(r.right(), y)],
+            Stroke::new(1.0_f32, color),
+        );
+        p.text(
+            pos2(r.left() - 12.0, y),
+            egui::Align2::RIGHT_CENTER,
+            label,
+            egui::FontId::proportional(9.5),
+            pal().text_muted,
         );
     }
-    p.line_segment(
-        [pos2(r.left(), y_of(0.0)), pos2(r.right(), y_of(0.0))],
-        Stroke::new(1.0_f32, pal().border_hi),
-    );
 
     // Summed response + filled area.
     let n = 160;
@@ -735,20 +744,27 @@ fn eq_graph(ui: &mut Ui, bands: &mut [EqBand]) -> bool {
             .interact(hit, ui.id().with(("eq_handle", i)), Sense::drag())
             .on_hover_cursor(egui::CursorIcon::Grab)
             .on_hover_text(format!("{} · drag to tune", band.kind.label()));
+        // Anchor the drag to the original band, even after crossing a plot edge.
+        if resp.drag_started() {
+            ui.data_mut(|m| m.insert_temp(resp.id, *band));
+        }
         if resp.dragged() {
-            if let Some(pos) = resp.interact_pointer_pos() {
-                band.freq_hz = x_to_freq(pos.x.clamp(r.left(), r.right()), r).clamp(20.0, 20000.0);
+            let start = ui.data(|m| m.get_temp::<EqBand>(resp.id));
+            let origin = ui.input(|i| i.pointer.press_origin());
+            if let (Some(start), Some(origin), Some(pos)) =
+                (start, origin, resp.interact_pointer_pos())
+            {
+                let delta = pos - origin;
+                let ratio = (20_000.0_f32 / 20.0).powf(delta.x / r.width());
+                band.freq_hz = (start.freq_hz * ratio).clamp(20.0, 20000.0);
                 if band.kind.has_gain() {
-                    band.gain_db = egui::remap(
-                        pos.y.clamp(r.top(), r.bottom()),
-                        r.bottom()..=r.top(),
-                        -EQ_RANGE_DB..=EQ_RANGE_DB,
-                    )
-                    .clamp(-24.0, 24.0);
+                    band.gain_db = (start.gain_db - delta.y * 2.0 * EQ_RANGE_DB / r.height())
+                        .clamp(-EQ_RANGE_DB, EQ_RANGE_DB);
                 }
             }
         }
         commit |= resp.drag_stopped();
+        widgets::feedback(ui, &resp, hit, 9.0);
         let active =
             ui.ctx()
                 .animate_bool_with_time(resp.id, resp.hovered() || resp.dragged(), 0.1);
@@ -806,7 +822,7 @@ fn eq_table(ui: &mut Ui, bands: &mut Vec<EqBand>) -> bool {
                     });
                 commit |= drag(ui, &mut band.freq_hz, 20.0..=20000.0, " Hz", 0, true);
                 ui.add_enabled_ui(band.kind.has_gain(), |ui| {
-                    commit |= drag(ui, &mut band.gain_db, -24.0..=24.0, " dB", 1, false);
+                    commit |= drag(ui, &mut band.gain_db, -EQ_RANGE_DB..=EQ_RANGE_DB, " dB", 1, false);
                 });
                 commit |= drag(ui, &mut band.q, 0.1..=10.0, "", 2, true);
                 if widgets::icon_button(ui, 24.0, "Remove band", can_remove, widgets::icon_close).clicked() {
@@ -858,6 +874,74 @@ fn drag(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eq_drag_keeps_the_grab_offset_at_both_gain_limits() {
+        for gain_db in [-24.0_f32, -22.5, 22.5, 24.0] {
+            let band = EqBand {
+                kind: EqBandKind::Peaking,
+                freq_hz: 1234.0,
+                gain_db,
+                q: 1.0,
+            };
+            let mut h = egui_kittest::Harness::builder().build_ui_state(
+                |ui, (band, center): &mut (EqBand, egui::Pos2)| {
+                    eq_graph(ui, std::slice::from_mut(band));
+                    let id = ui.id().with(("eq_handle", 0_usize));
+                    *center = ui.ctx().read_response(id).unwrap().rect.center();
+                },
+                (band, egui::Pos2::ZERO),
+            );
+            let center = h.state().1;
+            let sign = gain_db.signum();
+            let grab = center + vec2(5.0, 6.0 * sign);
+            h.input_mut().events.push(egui::Event::PointerMoved(grab));
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos: grab,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            h.run_steps(2);
+            assert_eq!(h.state().0, band);
+            let across = grab + vec2(40.0, 0.0);
+            for (dy, expected) in [(0.0, gain_db), (-40.0 * sign, 24.0 * sign), (0.0, gain_db)] {
+                h.input_mut()
+                    .events
+                    .push(egui::Event::PointerMoved(across + vec2(0.0, dy)));
+                h.run_steps(2);
+                assert!(h.state().0.freq_hz > band.freq_hz);
+                assert_eq!(h.state().0.gain_db, expected);
+                assert_eq!(h.state().1.y == center.y, expected == gain_db);
+            }
+        }
+    }
+
+    #[test]
+    fn added_stage_opens_even_if_its_id_was_collapsed() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([800.0, 1000.0])
+            .build_ui_state(
+                |ui, chain| {
+                    chain_editor(ui, chain);
+                },
+                AuxEffectChain::default(),
+            );
+        for _ in 0..2 {
+            h.get_by_label("+  Add stage").click();
+            h.run_steps(4);
+            h.get_by_label("Noise gate").click();
+            h.run_steps(12);
+            assert_eq!(h.state().effects[0].id, "gate-1");
+            assert!(h.query_by_label("Threshold").is_some());
+            h.get_by_label("Collapse").click();
+            h.run_steps(12);
+            assert!(h.query_by_label("Threshold").is_none());
+            h.get_by_label("Remove stage").click();
+            h.run_steps(4);
+        }
+    }
 
     #[test]
     fn biquad_curves_hit_their_design_points() {

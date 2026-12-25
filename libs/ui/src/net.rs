@@ -7,10 +7,10 @@
 use crate::theme::{self, pal};
 use crate::widgets::{self, Tone};
 use crate::{HakoAppUi, UiCommand};
-use egui::{pos2, vec2, Color32, Rect, Stroke, Ui};
+use egui::{pos2, Color32, Rect, Stroke, Ui};
 use hako_core::net::{
     validate_name, NetOp, NetState, PairRequest, PeerState, DEFAULT_PORT, DISCOVERY_PORT,
-    JITTER_MAX_MS, JITTER_MIN_MS,
+    JITTER_MAX_MS, JITTER_MIN_MS, MAX_NAME,
 };
 
 /// The network state as the page shows it.
@@ -279,21 +279,14 @@ impl HakoAppUi {
                         if widgets::button(ui, "Cancel").clicked() {
                             self.net.forget = None;
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Forget").color(pal().on_accent),
-                                )
-                                .fill(pal().danger)
-                                .min_size(vec2(theme::BUTTON_MIN_W, theme::CONTROL_H)),
-                            )
+                        if widgets::danger_button(ui, "Forget")
                             .on_hover_text("Unpair: pairing again needs a new Accept")
                             .clicked()
                         {
                             ops.push(NetOp::Forget { id: p.id.clone() });
                             self.net.forget = None;
                         }
-                    } else if widgets::button(ui, "Forget").clicked() {
+                    } else if widgets::button(ui, "Forget…").clicked() {
                         self.net.forget = Some(p.id.clone());
                     }
                 });
@@ -341,7 +334,7 @@ impl HakoAppUi {
                 |ui| {
                     let (min, max) = (JITTER_MIN_MS as f32, JITTER_MAX_MS as f32);
                     let mut ms = p.jitter_ms as f32;
-                    ui.label(widgets::value_text(format!("{} ms", p.jitter_ms)));
+                    widgets::readout(ui, format!("{} ms", p.jitter_ms), theme::VALUE_W);
                     let resp = widgets::slider(
                         ui,
                         egui::Slider::new(&mut ms, min..=max)
@@ -434,9 +427,12 @@ fn this_computer(ui: &mut Ui, st: &NetState, ops: &mut Vec<NetOp>) {
                 "Name",
                 Some("Shown to other computers; empty uses the hostname"),
                 |ui| {
-                    if let Some(name) = name_field(ui, &st.name) {
-                        ops.push(NetOp::SetName { name });
-                    }
+                    ui.vertical(|ui| {
+                        ui.set_width(theme::DROPDOWN_W);
+                        if let Some(name) = name_field(ui, &st.name) {
+                            ops.push(NetOp::SetName { name });
+                        }
+                    });
                 },
             );
             if !st.id.is_empty() {
@@ -453,15 +449,23 @@ fn name_field(ui: &mut Ui, name: &str) -> Option<String> {
     let mut draft = ui
         .data(|m| m.get_temp::<String>(id))
         .unwrap_or_else(|| name.to_string());
-    let resp = widgets::text_field(ui, &mut draft, "Hostname", 200.0);
-    if resp.has_focus() {
+    let resp = widgets::text_field(ui, &mut draft, "Hostname", ui.available_width());
+    let escape = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let trimmed = draft.trim();
+    let invalid = !trimmed.is_empty() && validate_name(trimmed).is_err();
+    if !escape && (resp.has_focus() || invalid) {
+        if invalid {
+            ui.label(
+                egui::RichText::new(format!("Use up to {MAX_NAME} printable characters."))
+                    .small()
+                    .color(pal().warn),
+            );
+        }
         ui.data_mut(|m| m.insert_temp(id, draft));
         return None;
     }
     ui.data_mut(|m| m.remove_temp::<String>(id));
-    let draft = draft.trim();
-    (resp.lost_focus() && draft != name && (draft.is_empty() || validate_name(draft).is_ok()))
-        .then(|| draft.to_string())
+    (resp.lost_focus() && !escape && trimmed != name).then(|| trimmed.to_string())
 }
 
 /// An incoming request (Accept / Deny), one we sent (Cancel), or ours
@@ -535,4 +539,43 @@ fn request_card(ui: &mut Ui, r: &PairRequest, ops: &mut Vec<NetOp>) {
         });
     });
     ui.add_space(theme::SPACE_MD);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn network_name_keeps_invalid_drafts_and_accepts_an_empty_hostname_override() {
+        let mut h = egui_kittest::Harness::builder().build_ui_state(
+            |ui, sent: &mut Vec<String>| sent.extend(name_field(ui, "Desk")),
+            Vec::new(),
+        );
+        let id = egui::Id::new("net_name");
+        let long = "é".repeat(MAX_NAME + 1);
+        for (draft, key) in [
+            (long.as_str(), egui::Key::Tab),
+            (long.as_str(), egui::Key::Enter),
+            ("Office", egui::Key::Escape),
+            ("  ", egui::Key::Enter),
+        ] {
+            h.press_key(egui::Key::Tab);
+            h.run_steps(4);
+            h.press_key_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            h.run_steps(2);
+            h.input_mut().events.push(egui::Event::Text(draft.into()));
+            h.run_steps(2);
+            h.press_key(key);
+            h.run_steps(4);
+            let saved = h.ctx.data(|m| m.get_temp::<String>(id));
+            if draft == long {
+                assert_eq!(saved.as_deref(), Some(draft));
+                h.get_by_label("Use up to 32 printable characters.");
+            } else {
+                assert_eq!(saved, None);
+            }
+        }
+        assert_eq!(h.state(), &[""]);
+    }
 }

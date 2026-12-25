@@ -215,7 +215,7 @@
 }
 
 .isl-plan-line-warn {
-    color: @warn@;
+    color: @text@;
 }
 
 .isl-chip {
@@ -227,7 +227,7 @@
 }
 
 .isl-note {
-    color: @faint@;
+    color: @muted@;
     font-size: 0.78em;
 }
 

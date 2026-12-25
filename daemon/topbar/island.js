@@ -12,6 +12,9 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 let COLORS = {};
 let ALERTS = null;
 const COLOR_DEFAULTS = {
+    bg: '#111318',
+    hover: '#22252c',
+    text: '#f2f3f5',
     cpu: '#6ed8ff',
     memory: '#b8a0ff',
     gpu: '#ff8b6a',
@@ -29,6 +32,22 @@ const LINE_CAP_ROUND = 1;
 function hexToRgb(hex) {
     const value = parseInt(String(hex).slice(1), 16);
     return [(value >> 16 & 255) / 255, (value >> 8 & 255) / 255, (value & 255) / 255];
+}
+
+// Accents are unrestricted for graphics. Text must also work on hover/focus.
+function textColor(accent, colors = COLORS) {
+    const luminance = hex => {
+        const [r, g, b] = hexToRgb(hex).map(c =>
+            c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const fg = luminance(accent);
+    for (const background of [colors.bg, colors.hover]) {
+        const bg = luminance(background);
+        if ((Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05) < 4.5)
+            return colors.text;
+    }
+    return accent;
 }
 
 function severityColor(percent, base) {
@@ -291,7 +310,7 @@ class Bar {
 // A percent label, tinted once the reading needs attention.
 function setValue(actor, percent, color, suffix = '') {
     actor.text = formatPercent(percent) + (Number.isFinite(percent) ? suffix : '');
-    actor.set_style(ALERTS && percent >= ALERTS.warn ? 'color: ' + color + ';' : null);
+    actor.set_style(ALERTS && percent >= ALERTS.warn ? 'color: ' + textColor(color) + ';' : null);
 }
 
 // ---------------------------------------------------------------- layouts
@@ -325,7 +344,7 @@ function underlineMetric() {
 
 function textMetric(name, key) {
     const actor = hbox('isl-metric');
-    actor.add_child(label(name, 'isl-metric-name', {style: 'color: ' + COLORS[key] + ';'}));
+    actor.add_child(label(name, 'isl-metric-name', {style: 'color: ' + textColor(COLORS[key]) + ';'}));
     const value = label('–', 'isl-metric-value');
     actor.add_child(value);
     return {actor, set: (percent, color) => setValue(value, percent, color)};
@@ -408,6 +427,9 @@ export class Island {
         this._capsuleSystem.cpu.actor.visible = this._settings.cpu;
         this._capsuleSystem.memory.actor.visible = this._settings.memory;
         this._capsuleSystem.gpu.actor.visible = this._settings.gpu && this._system.gpuAvailable;
+        this._hasSystem = Object.values(this._capsuleSystem).some(m => m.actor.visible);
+        if (!this._hasSystem)
+            left.add_child(label('hako', 'isl-metric-value'));
         this._left = new St.Button({
             style_class: 'isl-part isl-part-left',
             child: left,
@@ -717,7 +739,7 @@ export class Island {
         const table = vbox('isl-table');
         const tableRow = (name, key, graphic, detail) => {
             const row = hbox('isl-trow');
-            row.add_child(label(name, 'isl-tname', {style: 'color: ' + COLORS[key] + ';'}));
+            row.add_child(label(name, 'isl-tname', {style: 'color: ' + textColor(COLORS[key]) + ';'}));
             const value = label('', 'isl-tvalue');
             row.add_child(value);
             row.add_child(graphic);
@@ -778,7 +800,7 @@ export class Island {
             box.add_child(value);
             const set = (percent, color) => {
                 value.text = Number.isFinite(percent) ? formatPercent(percent) + '%' : '–';
-                value.set_style('color: ' + (Number.isFinite(percent) ? color : COLORS[key]) + ';');
+                value.set_style('color: ' + textColor(Number.isFinite(percent) ? color : COLORS[key]) + ';');
             };
             return {box, head, set};
         };
@@ -905,7 +927,8 @@ export class Island {
     _renderUsage() {
         if (!this._capsule || !this._usage)
             return;
-        const hidden = [];
+        const inactive = [];
+        const failed = [];
         const spoken = [];
         for (const provider of this._services.AI_PROVIDERS) {
             const state = this._usage.state[provider.id];
@@ -913,11 +936,13 @@ export class Island {
             const ok = !state.failed || state.stale;
             const capsule = this._capsuleUsage[provider.id];
             const plan = this._plans[provider.id];
+            if (state.inactive)
+                inactive.push(provider.label);
+            else if (state.failed && payload.reason !== 'usage_unknown')
+                failed.push(provider.label);
             plan.row.visible = state.visible;
             if (!state.visible) {
                 capsule.actor.visible = false;
-                if (!this._usage.loading)
-                    hidden.push(provider.label);
                 continue;
             }
 
@@ -926,9 +951,12 @@ export class Island {
             capsule.set(percent, color);
             plan.meter.set(percent, color);
             capsule.actor.visible = ok && this._settings[provider.id];
-            capsule.actor.opacity = state.stale ? 160 : 255;
+            if (this._layoutId === 'pillars')
+                capsule.actor.opacity = state.stale ? 160 : 255;
+            else
+                capsule.actor.set_style(state.stale ? 'font-style: italic;' : null);
             if (capsule.actor.visible)
-                spoken.push(provider.label + ' ' + formatPercent(percent) + ' percent');
+                spoken.push(provider.label + ' ' + formatPercent(percent) + ' percent' + (state.stale ? ', stale' : ''));
 
             const lines = ok || payload.reason === 'usage_unknown'
                 ? this._planDetails(provider.id, payload)
@@ -944,13 +972,17 @@ export class Island {
         }
 
         const notes = [];
-        if (hidden.length > 0)
-            notes.push(hidden.join(', ') + ': no active plan or login. Checked again on login, daily or with Refresh.');
-        notes.push(this._usage.loading
-            ? 'Checking usage…'
-            : 'Checked ' + this._usage.checkedAt.format('%H:%M') + ', every 5 minutes.');
+        if (inactive.length > 0)
+            notes.push(inactive.join(', ') + ': no active plan or login. Checked again on login, daily or with Refresh.');
+        if (this._usage.loading)
+            notes.push('Checking usage…');
+        else if (failed.length > 0)
+            notes.push(failed.join(', ') + ': usage check failed. Retrying in 5 minutes, or use Refresh now.');
+        else if (inactive.length < this._services.AI_PROVIDERS.length)
+            notes.push('Active plans checked ' + this._usage.checkedAt.format('%H:%M') + ', every 5 minutes.');
         this._usageNote.text = notes.join('\n');
         this._right.visible = spoken.length > 0;
+        this._left.visible = this._hasSystem || !this._right.visible;
         this._right.accessible_name = 'AI usage, ' + spoken.join(', ');
     }
 }

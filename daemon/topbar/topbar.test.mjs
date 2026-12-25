@@ -13,7 +13,7 @@ function load(filename, names, globals) {
     return runInNewContext(`${source}\n({${names}})`, {TextDecoder, ...globals}, {filename});
 }
 
-const {Island, formatResetIn} = load('island.js', 'Island, formatResetIn', {
+const {Island, formatResetIn, textColor} = load('island.js', 'Island, formatResetIn, textColor', {
     Date: {parse: Date.parse, now: () => 0},
 });
 
@@ -54,6 +54,60 @@ function sampler() {
     }};
 }
 
+test('text falls back on Paper, low-contrast overrides and hover, not on readable accents', () => {
+    const paper = {bg: '#f6f7f9', hover: '#e6e8ec', text: '#16181d'};
+    for (const accent of ['#df8a68', '#63d7fa', '#6fdaa9', '#ffffff', '#dc2626'])
+        assert.equal(textColor(accent, paper), paper.text);
+    const dark = {bg: '#111318', hover: '#22252c', text: '#f2f3f5'};
+    assert.equal(textColor('#000000', dark), dark.text);
+    assert.equal(textColor('#63d7fa', dark), '#63d7fa');
+    assert.equal(textColor('#7c3aed', paper), '#7c3aed');
+});
+
+function capsule(settings, usage) {
+    class Actor {
+        constructor(props) { Object.assign(this, {visible: true, children: []}, props); }
+        add_child(actor) { this.children.push(actor); }
+        connect(signal, callback) { this[signal] = callback; }
+        set_style() {}
+    }
+    const {Island} = load('island.js', 'Island', {
+        St: {BoxLayout: Actor, Button: Actor, Label: Actor}, Clutter: {ActorAlign: {}},
+        Main: {panel: {_centerBox: {insert_child_at_index() {}}, statusArea: {}}},
+    });
+    const island = new Island({services: {AI_PROVIDERS: [{id: 'grok', label: 'Grok', percentKey: 'weekly_percent'}]}});
+    island._settings = settings;
+    island._layout = {metric: () => ({actor: new Actor(), set() {}})};
+    island._system = {gpuAvailable: false};
+    island._usage = usage;
+    island._usageNote = {};
+    island._plans = {grok: {row: {}, meter: {set() {}}, lines: [{}], state: {}}};
+    island._buildCapsule();
+    island._renderUsage();
+    return island;
+}
+
+test('a visible, focusable sheet trigger survives empty readings and disappearing plans', () => {
+    const empty = capsule({cpu: false, memory: false, gpu: false}, null);
+    assert.equal(empty._left.child.children.find(actor => actor.visible).text, 'hako');
+    assert.equal(empty._left.can_focus, true);
+    let opened = false;
+    empty._sheet = {toggle() { opened = true; }};
+    empty._left.clicked();
+    assert.ok(opened);
+
+    const grok = {visible: true, payload: {weekly_percent: 30}};
+    const island = capsule({gpu: true, grok: true}, {state: {grok}, checkedAt: {format: () => '12:00'}});
+    assert.equal(island._left.visible, false);
+    assert.equal(island._right.visible, true);
+    grok.visible = false;
+    grok.inactive = true;
+    island._renderUsage();
+    assert.equal(island._right.visible, false);
+    assert.equal(island._left.visible, true);
+    assert.equal(island._left.child.children.find(actor => actor.visible).text, 'hako');
+});
+
 test('NVIDIA samples only the first card in every interval', () => {
     assert.ok(sampler().argv.includes('--id=0'));
 });
@@ -67,6 +121,51 @@ test('network rates count only comparable counters on each interface', () => {
     tick({eth0: [1080, 1040], wifi: [10000, 10000]});
     assert.deepEqual(tick({eth0: [1100, 1050], wifi: [1, 2], lo: [100, 100]}), {down: 10, up: 5});
     assert.deepEqual(tick({wifi: [3, 8], lo: [500, 500]}), {down: 1, up: 3});
+});
+
+test('failed checks retry in five minutes; only confirmed inactivity waits a day', () => {
+    let finish;
+    const {UsageService} = services({
+        get_real_time: () => 0, timeout_add_seconds() {},
+        DateTime: {new_now_local: () => ({format: () => '12:00'})},
+    }, {
+        SubprocessFlags: {},
+        Subprocess: {new: () => ({
+            communicate_utf8_async(_input, _cancel, done) {
+                finish = payload => done({
+                    get_successful: () => Boolean(payload),
+                    communicate_utf8_finish: () => [true, JSON.stringify({grok: payload})],
+                });
+            },
+        })},
+    });
+    const usage = new UsageService();
+    usage._watchLogin = () => {};
+    const island = capsule({grok: true}, usage);
+    usage.connect(() => island._renderUsage());
+    finish(null);
+    assert.match(island._usageNote.text, /Grok: usage check failed.*5 minutes.*Refresh/);
+    assert.doesNotMatch(island._usageNote.text, /no active plan/);
+    assert.equal(usage.state.grok.nextDue, 300);
+    usage.refresh(true);
+    assert.match(island._usageNote.text, /Checking usage/);
+    finish({status: 'unavailable', reason: 'no_subscription'});
+    assert.match(island._usageNote.text, /no active plan.*daily.*Refresh/);
+    assert.doesNotMatch(island._usageNote.text, /5 minutes/);
+    assert.equal(usage.state.grok.nextDue, 86400);
+    usage.refresh(true);
+    finish({status: 'unavailable', reason: 'helper_missing'});
+    assert.match(island._usageNote.text, /usage check failed/);
+    assert.equal(usage.state.grok.nextDue, 300);
+    usage.refresh(true);
+    finish({status: 'ok', available: true, weekly_percent: 25});
+    assert.equal(island._right.visible, true);
+    assert.doesNotMatch(island._usageNote.text, /failed|no active plan/);
+    usage.refresh(true);
+    finish(null);
+    assert.equal(usage.state.grok.stale, true);
+    assert.equal(island._right.visible, true);
+    assert.match(island._right.accessible_name, /25 percent, stale/);
 });
 
 test('an active plan with unknown usage stays visible without a meter value', () => {

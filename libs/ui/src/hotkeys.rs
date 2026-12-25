@@ -99,6 +99,10 @@ impl HotkeysUi {
         self.state.as_ref()?.status.iter().find(|s| s.id == id)
     }
 
+    pub(crate) fn active(&self, b: &HotkeyBinding) -> bool {
+        b.enabled && self.status(&b.id).is_none_or(|s| s.active)
+    }
+
     /// Checks `ops` against the local file and sends them; a refused edit is
     /// kept to be shown at binding `id`. Returns whether it was sent.
     pub(crate) fn send(&mut self, id: &str, ops: Vec<HotkeyOp>, out: &mut Vec<UiCommand>) -> bool {
@@ -280,12 +284,37 @@ pub struct KeyMark {
     /// The whole chord, mode and action, for the tooltip.
     pub tip: String,
     pub binding: String,
+    pub active: bool,
+}
+
+pub(crate) fn color(active: bool) -> Color32 {
+    if active {
+        pal().hotkey
+    } else {
+        pal().text_faint
+    }
 }
 
 /// Keys of this device that are part of an enabled hotkey covering it.
 pub fn key_marks(file: &HotkeysFile, vendor_id: u16, product_id: u16) -> Vec<(u16, KeyMark)> {
+    device_marks(file, vendor_id, product_id, |_| true)
+}
+
+pub(crate) fn device_marks(
+    file: &HotkeysFile,
+    vendor_id: u16,
+    product_id: u16,
+    active: impl Fn(&HotkeyBinding) -> bool,
+) -> Vec<(u16, KeyMark)> {
     let mut marks: Vec<(u16, KeyMark)> = Vec::new();
-    for b in file.for_device(vendor_id, product_id).filter(|b| b.enabled) {
+    // A shared modifier should show the active chord first.
+    let mut bindings: Vec<_> = file
+        .for_device(vendor_id, product_id)
+        .filter(|b| b.enabled)
+        .map(|b| (b, active(b)))
+        .collect();
+    bindings.sort_by_key(|(_, active)| !active);
+    for (b, active) in bindings {
         let trigger = b.trigger();
         let feature = b.action.feature();
         for k in &b.keys {
@@ -301,8 +330,13 @@ pub fn key_marks(file: &HotkeysFile, vendor_id: u16, product_id: u16) -> Vec<(u1
                         KeyMark {
                             label: label.clone(),
                             summary: summary(b),
-                            tip: describe(b),
+                            tip: if active {
+                                describe(b)
+                            } else {
+                                format!("{} · Inactive", describe(b))
+                            },
                             binding: b.id.clone(),
+                            active,
                         },
                     ));
                 }
@@ -392,12 +426,7 @@ pub(crate) fn editor(
             if live {
                 capture_caps(ui, hk.capture.as_ref());
             } else {
-                let color = if b.enabled {
-                    theme::HOTKEY
-                } else {
-                    pal().text_faint
-                };
-                chord_caps(ui, &b.keys, b.exact_side, color);
+                chord_caps(ui, &b.keys, b.exact_side, color(hk.active(b)));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if here.is_none() {
@@ -553,8 +582,12 @@ fn options(
         ui,
         "Pass-through",
         Some(match b.pass {
-            PassThrough::Listen => "The keys also reach the app in focus",
-            PassThrough::Block => "Apps never see the chord (the keyboard is grabbed)",
+            PassThrough::Listen => {
+                "Keys pass through. On grabbed mice, hotkey buttons are blocked."
+            }
+            PassThrough::Block => {
+                "Only grabbed devices block the chord. Other devices pass it through."
+            }
         }),
         |ui| {
             let sel = Some(usize::from(b.pass == PassThrough::Block));
@@ -636,7 +669,7 @@ fn block_warning(ui: &mut Ui, b: &HotkeyBinding) {
         ui.colored_label(
             pal().warn,
             egui::RichText::new(
-                "Block is recommended: while a modifier is held, apps could read typed text as shortcuts.",
+                "Typing waits until you release modifiers visible to apps. Block can avoid this on grabbed devices.",
             )
             .small(),
         );
@@ -648,7 +681,7 @@ fn ms_row(ui: &mut Ui, label: &str, hint: &str, ms: u32, (lo, hi): (u32, u32)) -
     let mut v = ms.clamp(lo, hi) as f32;
     let mut commit = false;
     widgets::row(ui, label, Some(hint), |ui| {
-        ui.label(widgets::value_text(format!("{} ms", v.round())));
+        widgets::readout(ui, format!("{} ms", v.round()), theme::VALUE_W);
         let resp = widgets::slider(
             ui,
             egui::Slider::new(&mut v, lo as f32..=hi as f32)
@@ -686,7 +719,7 @@ pub(crate) fn status_lines(ui: &mut Ui, hk: &HotkeysUi, b: &HotkeyBinding) {
                 .on_hover_text("Its feature is off, so pressing it does nothing");
         }
         if !s.devices.is_empty() {
-            widgets::hint(ui, &format!("Fires from {}", s.devices.join(", ")));
+            widgets::hint(ui, &format!("Devices: {}", s.devices.join(", ")));
         }
     });
     for p in &s.problems {

@@ -160,7 +160,7 @@ const HOTKEY_TILE: usize = 6;
 fn tile_color(i: usize) -> Color32 {
     match i {
         0 => pal().text_muted,
-        HOTKEY_TILE => theme::HOTKEY,
+        HOTKEY_TILE => pal().hotkey,
         i => mode_color(RemapMode::ALL[i - 1]),
     }
 }
@@ -425,7 +425,7 @@ pub(super) fn panel(ui: &mut Ui, cx: &mut Cx, selected: &mut Option<EvdevKey>) {
                     cx.clear(source);
                 }
                 match (&bound, &mark) {
-                    (None, Some(m)) => widgets::pill(ui, &m.summary, theme::HOTKEY),
+                    (None, Some(m)) => widgets::pill(ui, &m.summary, hotkeys::color(m.active)),
                     _ => widgets::pill(ui, &describe(bound.as_ref()), color),
                 };
             });
@@ -560,31 +560,14 @@ fn hotkey_panel(ui: &mut Ui, cx: &mut Cx, source: EvdevKey) {
 }
 
 fn target_row(ui: &mut Ui, cx: &mut Cx, source: EvdevKey, draft: &mut Draft) {
-    let listening = cx.remaps.capturing == Some(CaptureRole::Target)
-        && cx.remaps.capture_source == Some(source);
     widgets::row(
         ui,
         "Sends",
         Some("Press a key, or pick one from Actions"),
         |ui| {
-            if listening {
-                if ui.button("Cancel").clicked() {
-                    cx.cancel_capture(false);
-                }
-                let t = ui.input(|i| i.time) as f32;
-                ui.ctx().request_repaint();
-                ui.label(
-                    egui::RichText::new("Press any key…  Esc cancels").color(
-                        pal()
-                            .accent
-                            .gamma_multiply(0.6 + 0.4 * (t * 4.0).sin().abs()),
-                    ),
-                );
-                return;
-            }
             if ui
                 .button("Press a key…")
-                .on_hover_text("Click, then press the key or button to send")
+                .on_hover_text("The next key or button sets the output immediately. Esc cancels.")
                 .clicked()
             {
                 draft.pending = draft.binding(source).is_none() || draft.pending;

@@ -488,6 +488,8 @@ export class UsageService extends Emitter {
             return;
         }
         this._processForced = forceAll;
+        this.loading = true;
+        this.emit(this.state);
         this._process.communicate_utf8_async(null, null, (source, result) => {
             this._process = null;
             if (this._destroyed)
@@ -559,13 +561,10 @@ export class UsageService extends Emitter {
             Object.assign(state, {payload: this._cache[id], stale: true, failed: true});
         }
 
-        // Reappear only on a validated plan; transient errors keep the
-        // current visibility and cadence.
+        // Only a confirmed missing plan or login warrants waiting a day.
+        // A failed check can be invisible too, but retries at the normal rate.
+        state.inactive = hidesProvider(payload);
         const hasPlan = !state.failed || state.payload.reason === 'usage_unknown';
-        if (hidesProvider(state.payload) && !state.stale)
-            state.inactive = true;
-        else if (hasPlan)
-            state.inactive = false;
         state.visible = !state.inactive && (state.visible || hasPlan);
         state.nextDue = nowSeconds() +
             (state.inactive ? USAGE_INACTIVE_INTERVAL_SECONDS : USAGE_INTERVAL_SECONDS);

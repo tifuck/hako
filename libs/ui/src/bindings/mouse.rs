@@ -2,9 +2,10 @@
 
 use super::library::Action;
 use super::{describe, glow, is_locked, key_name, mode_color, Cx};
+use crate::hotkeys;
 use crate::theme::{self, pal};
 use egui::{pos2, vec2, Color32, Pos2, Rect, Sense, Stroke, Ui};
-use hako_core::remap::{CaptureRole, EvdevKey};
+use hako_core::remap::EvdevKey;
 
 /// Buttons drawn on the body, in callout order (left column, then right).
 const DRAWN: [EvdevKey; 5] = [
@@ -204,6 +205,7 @@ pub(super) fn hero(
             .map(|(_, m)| m)
             .filter(|_| !locked);
         let flashing = mark.is_some_and(|m| flash.as_ref() == Some(&m.binding));
+        let mark_color = hotkeys::color(mark.is_some_and(|m| m.active));
         let is_sel = *selected == Some(key);
         let target = !locked && dragging && over(&|r| r.dnd_hover_payload::<Action>().is_some());
         let hot = ui.ctx().animate_bool_with_time(
@@ -212,7 +214,7 @@ pub(super) fn hero(
             0.12,
         );
         let tint = bound.map_or_else(
-            || mark.map_or(pal().accent, |_| theme::HOTKEY),
+            || mark.map_or(pal().accent, |_| mark_color),
             |b| mode_color(b.mode),
         );
         let ring = if target { theme::pal().ok } else { tint };
@@ -311,7 +313,7 @@ pub(super) fn hero(
                 card,
                 10,
                 16,
-                theme::HOTKEY.gamma_multiply(0.2 + 0.4 * pulse),
+                mark_color.gamma_multiply(0.2 + 0.4 * pulse),
             );
         }
         p.rect_filled(
@@ -422,9 +424,5 @@ pub(super) fn hero(
     let logo = pos2(mid, body.bottom() - 74.0);
     p.circle_filled(logo, 22.0, lit.gamma_multiply(0.10));
     p.circle_filled(logo, 9.0, lit.gamma_multiply(0.85));
-
-    if cx.remaps.capturing == Some(CaptureRole::Source) {
-        super::detect_overlay(ui, area, "button");
-    }
     dropped
 }

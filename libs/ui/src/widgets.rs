@@ -3,6 +3,52 @@
 use crate::theme::{self, pal};
 use egui::{pos2, vec2, Color32, CornerRadius, Rect, Response, Sense, Stroke, Ui};
 
+/// Feedback independent of a control's persistent selected or on state.
+pub fn feedback(ui: &Ui, resp: &Response, rect: Rect, radius: f32) {
+    if !resp.enabled() {
+        return;
+    }
+    if resp.is_pointer_button_down_on() || resp.clicked() {
+        ui.painter()
+            .rect_filled(rect, radius, pal().text.gamma_multiply(0.16));
+    }
+    if resp.has_focus() || resp.highlighted() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            radius + 2.0,
+            Stroke::new(1.5_f32, pal().text),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
+/// Equal gutters in both directions, including when the grid wraps.
+pub fn tile_grid<T>(
+    ui: &mut Ui,
+    items: &[T],
+    min_width: f32,
+    mut tile: impl FnMut(&mut Ui, &T, f32),
+) {
+    if items.is_empty() {
+        return;
+    }
+    let gap = theme::SPACE_MD;
+    let fit = (((ui.available_width() + gap) / (min_width + gap)).floor() as usize).max(1);
+    let cols = items.len().div_ceil(items.len().div_ceil(fit));
+    let width = (ui.available_width() - gap * (cols - 1) as f32) / cols as f32;
+    for (i, row) in items.chunks(cols).enumerate() {
+        if i > 0 {
+            ui.add_space(gap - ui.spacing().item_spacing.y);
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for item in row {
+                tile(ui, item, width);
+            }
+        });
+    }
+}
+
 /// Pill switch with an animated knob.
 pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
     let (rect, mut resp) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::click());
@@ -19,13 +65,26 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
             ui.painter().rect_stroke(
                 rect,
                 r,
-                Stroke::new(1.0_f32, pal().border_hi),
+                Stroke::new(
+                    1.0_f32,
+                    if resp.hovered() {
+                        pal().text_muted
+                    } else {
+                        pal().border_hi
+                    },
+                ),
                 egui::StrokeKind::Inside,
             );
         }
         let x = egui::lerp((rect.left() + r)..=(rect.right() - r), t);
+        let edge = if !pal().dark && !*on {
+            Stroke::new(1.25_f32, pal().handle_edge)
+        } else {
+            Stroke::NONE
+        };
         ui.painter()
-            .circle_filled(pos2(x, rect.center().y), r - 3.0, Color32::WHITE);
+            .circle(pos2(x, rect.center().y), r - 3.0, pal().handle, edge);
+        feedback(ui, &resp, rect, r);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -108,6 +167,7 @@ pub fn segmented(
             font.clone(),
             color,
         );
+        feedback(ui, &resp, *r, 6.0);
         if resp.clicked() && !active {
             clicked = Some(i);
         }
@@ -168,15 +228,35 @@ pub fn knob(ui: &Ui, resp: &Response, t: f32) {
     );
     let c = pos2(x, resp.rect.center().y);
     let fill = if ui.is_enabled() {
-        Color32::WHITE
+        pal().handle
     } else {
         pal().text_faint
     };
     let r = 7.5 + 1.5 * hot;
     ui.painter()
-        .circle_filled(c + vec2(0.0, 1.0), r, Color32::from_black_alpha(60));
+        .circle_filled(c + vec2(0.0, 1.0), r, pal().handle_shadow);
     ui.painter()
-        .circle(c, r, fill, Stroke::new(1.0_f32, pal().border_hi));
+        .circle(c, r, fill, Stroke::new(1.0_f32, pal().handle_edge));
+    feedback(
+        ui,
+        resp,
+        Rect::from_center_size(c, vec2(2.0 * r, 2.0 * r)),
+        r,
+    );
+}
+
+/// A number readout of fixed width, right-aligned (so sliders don't shift).
+pub fn readout(ui: &mut Ui, text: String, width: f32) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), &text));
+    ui.painter().text(
+        r.right_center(),
+        egui::Align2::RIGHT_CENTER,
+        text,
+        egui::TextStyle::Body.resolve(ui.style()),
+        pal().text,
+    );
+    resp
 }
 
 /// A number readout beside a control, in the body face.
@@ -212,7 +292,7 @@ pub fn row(ui: &mut Ui, label: &str, hint: Option<&str>, add: impl FnOnce(&mut U
     );
     let sub = hint.map(|h| {
         wrap(
-            egui::RichText::new(h).small().color(pal().text_faint),
+            egui::RichText::new(h).small().color(pal().text_muted),
             egui::TextStyle::Small,
         )
     });
@@ -323,6 +403,27 @@ pub fn confirm(
     body: &str,
     action: &str,
 ) -> Option<bool> {
+    question(ctx, id, title, body, action, primary_button)
+}
+
+pub fn confirm_destructive(
+    ctx: &egui::Context,
+    id: egui::Id,
+    title: &str,
+    body: &str,
+    action: &str,
+) -> Option<bool> {
+    question(ctx, id, title, body, action, danger_button)
+}
+
+fn question(
+    ctx: &egui::Context,
+    id: egui::Id,
+    title: &str,
+    body: &str,
+    action: &str,
+    button_for_action: fn(&mut Ui, &str) -> Response,
+) -> Option<bool> {
     let mut end = None;
     let modal = egui::Modal::new(id).show(ctx, |ui| {
         ui.set_width(420.0);
@@ -337,7 +438,7 @@ pub fn confirm(
         ui.add_space(theme::SPACE_LG);
         // Actions bottom-right, the confirming one last.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if primary_button(ui, action).clicked() {
+            if button_for_action(ui, action).clicked() {
                 end = Some(true);
             }
             if button(ui, "Cancel").clicked() {
@@ -371,14 +472,15 @@ pub fn hint(ui: &mut Ui, text: &str) {
     ui.label(
         egui::RichText::new(text)
             .small()
-            .color(theme::pal().text_faint),
+            .color(theme::pal().text_muted),
     );
 }
 
 /// Small status pill.
 pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
-    let font = egui::FontId::proportional(11.5);
-    let galley = ui.fonts(|f| f.layout_no_wrap(text.into(), font, color));
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let ink = pal().ink(color).lerp_to_gamma(pal().text, 0.2);
+    let galley = ui.fonts(|f| f.layout_no_wrap(text.into(), font, ink));
     let size = vec2(galley.size().x + 24.0, 22.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
@@ -700,13 +802,9 @@ pub fn vertical_fader(ui: &Ui, rect: Rect, id: egui::Id, db: &mut f32, fill: Col
         ui.ctx()
             .animate_bool_with_time(id.with("hot"), resp.hovered() || resp.dragged(), 0.12);
     let knob = Rect::from_center_size(pos2(cx, knob_y), vec2(22.0 + 2.0 * hot, knob_h));
-    p.rect_filled(
-        knob.translate(vec2(0.0, 1.5)),
-        4.0,
-        Color32::from_black_alpha(90),
-    );
+    p.rect_filled(knob.translate(vec2(0.0, 1.5)), 4.0, pal().handle_shadow);
     let face = if ui.is_enabled() {
-        Color32::from_rgb(232, 234, 239)
+        pal().handle
     } else {
         pal().text_faint
     };
@@ -714,7 +812,7 @@ pub fn vertical_fader(ui: &Ui, rect: Rect, id: egui::Id, db: &mut f32, fill: Col
         knob,
         4.0,
         face,
-        Stroke::new(1.0_f32, pal().border_hi),
+        Stroke::new(1.0_f32, pal().handle_edge),
         egui::StrokeKind::Inside,
     );
     p.line_segment(
@@ -722,8 +820,9 @@ pub fn vertical_fader(ui: &Ui, rect: Rect, id: egui::Id, db: &mut f32, fill: Col
             pos2(knob.left() + 4.0, knob_y),
             pos2(knob.right() - 4.0, knob_y),
         ],
-        Stroke::new(2.0_f32, Color32::from_rgb(108, 111, 121)),
+        Stroke::new(2.0_f32, pal().handle_edge),
     );
+    feedback(ui, &resp, knob, 4.0);
     resp
 }
 
@@ -754,6 +853,7 @@ pub fn icon_button(
         pal().text_muted.lerp_to_gamma(pal().text, hover)
     };
     paint(ui.painter(), rect.shrink(size * 0.28), color);
+    feedback(ui, &resp, rect, 6.0);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tooltip));
     let resp = if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -771,14 +871,34 @@ pub fn button(ui: &mut Ui, text: &str) -> Response {
 
 /// Primary (accent) button.
 pub fn primary_button(ui: &mut Ui, text: &str) -> Response {
-    ui.add(
-        egui::Button::new(egui::RichText::new(text).color(pal().on_accent).strong())
-            .fill(pal().accent)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(theme::CONTROL_RADIUS))
-            .min_size(vec2(theme::BUTTON_MIN_W, theme::CONTROL_H)),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    filled_button(ui, text, pal().accent)
+}
+
+pub fn danger_button(ui: &mut Ui, text: &str) -> Response {
+    filled_button(ui, text, pal().danger)
+}
+
+fn filled_button(ui: &mut Ui, text: &str, fill: Color32) -> Response {
+    let resp = ui
+        .add(
+            egui::Button::new(egui::RichText::new(text).color(pal().on_accent).strong())
+                .fill(fill)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(theme::CONTROL_RADIUS))
+                .min_size(vec2(theme::BUTTON_MIN_W, theme::CONTROL_H)),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let radius = f32::from(theme::CONTROL_RADIUS);
+    if resp.hovered() {
+        ui.painter().rect_stroke(
+            resp.rect,
+            radius,
+            Stroke::new(1.5_f32, pal().text),
+            egui::StrokeKind::Inside,
+        );
+    }
+    feedback(ui, &resp, resp.rect, radius);
+    resp
 }
 
 /// The one dropdown look: fixed width, left-aligned value, chevron.
@@ -799,9 +919,26 @@ pub fn dropdown(
         })
 }
 
+/// One line of text cut with "…" to `width`.
+pub fn elided(
+    ui: &Ui,
+    text: &str,
+    size: f32,
+    color: Color32,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.into(),
+        egui::FontId::proportional(size),
+        color,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
+    ui.fonts(|f| f.layout_job(job))
+}
+
 /// A button drawn like `dropdown`, for menus with custom content (a combo
 /// box popup scrolls and clips anything taller than its first frame).
-pub fn dropdown_button(ui: &mut Ui, text: &str, width: f32, open: bool) -> Response {
+pub fn dropdown_button(ui: &mut Ui, text: &str, suffix: &str, width: f32, open: bool) -> Response {
     let resp = ui
         .allocate_ui_with_layout(
             vec2(width, theme::CONTROL_H),
@@ -821,19 +958,32 @@ pub fn dropdown_button(ui: &mut Ui, text: &str, width: f32, open: bool) -> Respo
     } else {
         pal().text_muted
     };
-    let galley = ui.painter().layout_no_wrap(
-        text.into(),
-        egui::TextStyle::Button.resolve(ui.style()),
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let pad = ui.spacing().button_padding.x;
+    let suffix = if text.ends_with(suffix) { suffix } else { "" };
+    let tail = ui
+        .painter()
+        .layout_no_wrap(suffix.into(), font.clone(), color);
+    let available = resp.rect.width() - 2.0 * pad - 20.0 - tail.size().x;
+    let galley = elided(
+        ui,
+        text.strip_suffix(suffix).unwrap_or(text),
+        font.size,
         color,
+        available,
     );
-    ui.painter().galley(
-        pos2(
-            resp.rect.left() + ui.spacing().button_padding.x,
-            resp.rect.center().y - galley.size().y / 2.0,
-        ),
-        galley,
-        color,
+    let resp = if galley.elided {
+        resp.on_hover_text(text)
+    } else {
+        resp
+    };
+    let start = pos2(
+        resp.rect.left() + pad,
+        resp.rect.center().y - galley.size().y / 2.0,
     );
+    ui.painter()
+        .galley(start + vec2(galley.size().x, 0.0), tail, color);
+    ui.painter().galley(start, galley, color);
     let chev = Rect::from_center_size(
         resp.rect.right_center() - vec2(ui.spacing().button_padding.x + 7.0, 0.0),
         vec2(9.0, 6.0),

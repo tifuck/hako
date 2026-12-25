@@ -3,9 +3,10 @@
 use super::layouts::Layout;
 use super::library::Action;
 use super::{glow, is_locked, key_name, mode_color, short, Cx};
+use crate::hotkeys;
 use crate::theme::{self, pal};
 use egui::{pos2, vec2, Rect, Sense, Stroke, Ui};
-use hako_core::remap::{CaptureRole, EvdevKey};
+use hako_core::remap::EvdevKey;
 
 /// Draws the keyboard; returns an action dropped onto a key this frame.
 pub(super) fn hero(
@@ -75,9 +76,10 @@ pub(super) fn hero(
             .map(|(_, m)| m)
             .filter(|_| live);
         let flashing = mark.is_some_and(|m| flash.as_ref() == Some(&m.binding));
+        let mark_color = hotkeys::color(mark.is_some_and(|m| m.active));
         let tint = bound
             .map(|b| mode_color(b.mode))
-            .or(mark.map(|_| theme::HOTKEY));
+            .or(mark.map(|_| mark_color));
 
         // Backlight bleeding out from under the cap.
         p.rect_filled(rect.expand(gap), 5.0, lit.gamma_multiply(0.10 + 0.22 * hot));
@@ -94,7 +96,7 @@ pub(super) fn hero(
                 rect,
                 6,
                 16,
-                theme::HOTKEY.gamma_multiply(0.3 + 0.5 * pulse),
+                mark_color.gamma_multiply(0.3 + 0.5 * pulse),
             );
         }
         // Skirt, then the top face lifted a little (more on hover).
@@ -149,7 +151,7 @@ pub(super) fn hero(
             p.rect_stroke(
                 rect,
                 5.0,
-                Stroke::new(2.0_f32, theme::HOTKEY),
+                Stroke::new(2.0_f32, mark_color),
                 egui::StrokeKind::Inside,
             );
         } else if resp.has_focus() {
@@ -199,7 +201,12 @@ pub(super) fn hero(
         // What it does now, printed small when the cap has room for it.
         let what = bound.map(short).or_else(|| mark.map(|m| m.label.clone()));
         if let Some(what) = what {
-            let galley = p.layout_no_wrap(what, sub.clone(), pal().text);
+            let color = if bound.is_none() && mark.is_some_and(|m| !m.active) {
+                pal().text_faint
+            } else {
+                pal().text
+            };
+            let galley = p.layout_no_wrap(what, sub.clone(), color);
             if unit >= 40.0 && galley.size().x <= face.width() - unit * 0.2 {
                 p.galley(
                     pos2(
@@ -207,7 +214,7 @@ pub(super) fn hero(
                         face.bottom() - 5.0 - galley.size().y,
                     ),
                     galley,
-                    pal().text,
+                    color,
                 );
             }
         }
@@ -230,10 +237,6 @@ pub(super) fn hero(
         }
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(tip);
-    }
-
-    if cx.remaps.capturing == Some(CaptureRole::Source) {
-        super::detect_overlay(ui, area, "key");
     }
     dropped
 }

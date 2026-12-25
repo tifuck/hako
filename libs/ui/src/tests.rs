@@ -697,6 +697,36 @@ fn themes_have_unique_ids_and_unknown_ids_fall_back() {
 }
 
 #[test]
+fn small_text_and_assignment_ink_contrast_with_their_surfaces() {
+    let luminance = |color: egui::Color32| {
+        let [r, g, b, _] = egui::Rgba::from(color).to_array();
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let contrast = |a, b| {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    };
+    for t in &theme::THEMES {
+        let p = t.palette;
+        for ink in [
+            p.text_faint,
+            p.text_muted,
+            p.hotkey,
+            p.ink(theme::MODE_REPEAT),
+            p.ink(theme::MODE_MACRO),
+            p.ink(theme::MODE_OFF),
+        ] {
+            for bg in [p.surface, p.surface_hi, p.key_top] {
+                assert!(contrast(ink, bg) >= 4.5, "{}: {ink:?} on {bg:?}", t.label);
+            }
+        }
+        assert_ne!(p.accent, p.hotkey);
+        assert!(contrast(p.handle_edge, p.handle) >= 3.0);
+        assert!(contrast(p.handle_edge, p.surface_hover) >= 3.0);
+    }
+}
+
+#[test]
 fn profile_names_are_filesystem_safe() {
     assert!(valid_profile_name("Gaming 2"));
     assert!(!valid_profile_name("../etc"));
@@ -1911,6 +1941,32 @@ fn a_solo_shows_on_the_inputs_it_silences() {
     assert!(file.live.inputs.iter().all(|i| !i.solo));
 }
 
+#[test]
+fn navigation_scrolls_to_the_last_page_at_minimum_height() {
+    let mut app = HakoAppUi {
+        state: Some(sample_state()),
+        daemon_error: None,
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let mut h = egui_kittest::Harness::builder()
+        .with_size([900.0, 600.0])
+        .build(|ctx| app.ui(ctx, &mut out));
+    h.run_steps(4);
+    let at = [100.0, 550.0];
+    pointer(&mut h, at, None);
+    h.input_mut().events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -500.0),
+        modifiers: Default::default(),
+    });
+    h.run_steps(12);
+    pointer(&mut h, at, Some(true));
+    pointer(&mut h, at, Some(false));
+    drop(h);
+    assert!(app.show_topbar);
+}
+
 /// Picking "Mixer" in the rail opens the page and asks for the mixer once.
 #[test]
 fn mixer_rail_entry_opens_the_page() {
@@ -2253,6 +2309,34 @@ fn a_macro_the_daemon_would_refuse_stays_unsaved() {
         .query_all_by_label_contains("emittable key")
         .next()
         .is_some());
+}
+
+#[test]
+fn save_as_never_replaces_a_listed_profile() {
+    use egui_kittest::kittest::Queryable;
+    let mut st = sample_state();
+    st.profiles.push("Night".into());
+    let mut h = drive(HakoAppUi {
+        state: Some(st),
+        daemon_error: None,
+        profile_draft: " Night ".into(),
+        show_settings: true,
+        ..Default::default()
+    });
+    h.ctx
+        .memory_mut(|m| m.open_popup(egui::Id::new("profile_popup")));
+    h.run_steps(3);
+    assert!(h.get_by_label("Save as").is_disabled());
+    h.get_by_role(egui::accesskit::Role::TextInput).click();
+    h.run_steps(2);
+    h.press_key(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(sent(&mut h).is_empty());
+    assert_eq!(h.state().0.profile_draft, " Night ");
+    h.state_mut().0.profile_draft = " Day ".into();
+    h.run_steps(3);
+    click(&mut h, "Save as");
+    assert!(matches!(sent(&mut h).as_slice(), [UiCommand::SaveProfile(n)] if n == "Day"));
 }
 
 /// The profile menu: update the current profile under its own name, and
@@ -3719,7 +3803,7 @@ fn snapshot_topbar() {
             use egui_kittest::kittest::Queryable;
             h.get_by_label("Readings").click();
             h.run_steps(4);
-            h.get_by_label("CPU colour").click();
+            h.get_by_label("CPU color").click();
             h.run_steps(8);
         },
     );

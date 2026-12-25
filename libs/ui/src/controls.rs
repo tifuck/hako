@@ -499,6 +499,7 @@ fn color_row(
         if custom {
             p.circle_stroke(r.center(), 11.0, Stroke::new(1.5_f32, pal().text));
         }
+        widgets::feedback(ui, &resp, r, 11.0);
         let popup = egui::Id::new(("color_popup", d.id.key()));
         let resp = resp
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -548,6 +549,7 @@ fn color_row(
                 ui.painter()
                     .circle_stroke(r.center(), 11.0, Stroke::new(1.5_f32, pal().text));
             }
+            widgets::feedback(ui, &resp, r, 11.0);
             if resp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
@@ -593,75 +595,63 @@ pub fn effect_tiles(ui: &mut Ui, d: &DeviceSnapshot, meta: &SettingMeta, out: &m
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(33));
 
-    let gap = theme::SPACE_SM;
-    // Fewest rows that fit, then spread tiles evenly so no row is a lone orphan.
-    let n = meta.options.len().max(1);
-    let fit = (((ui.available_width() + gap) / (112.0 + gap)).floor() as usize).max(2);
-    let rows = n.div_ceil(fit);
-    let cols = n.div_ceil(rows);
-    let w = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
-    for chunk in meta.options.chunks(cols) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for opt in chunk {
-                let selected = current == Some(&opt.value);
-                let (rect, resp) = ui.allocate_exact_size(vec2(w, 84.0), Sense::click());
-                let hover = ui
-                    .ctx()
-                    .animate_bool_with_time(resp.id, resp.hovered(), 0.12);
-                let sel = ui
-                    .ctx()
-                    .animate_bool_with_time(resp.id.with("sel"), selected, 0.18);
-                let p = ui.painter_at(rect.expand(2.0));
-                p.rect_filled(
-                    rect,
-                    10.0,
-                    theme::pal().bg.lerp_to_gamma(pal().surface_hi, hover),
-                );
-                p.rect_stroke(
-                    rect,
-                    10.0,
-                    Stroke::new(
-                        1.0 + sel,
-                        pal()
-                            .border
-                            .lerp_to_gamma(pal().border_hi, hover)
-                            .lerp_to_gamma(pal().accent, sel),
-                    ),
-                    egui::StrokeKind::Inside,
-                );
-                let preview =
-                    Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(rect.width() - 16.0, 44.0));
-                paint_effect(
-                    &p,
-                    preview,
-                    opt.value.as_str().unwrap_or(""),
-                    color,
-                    time,
-                    d.kind == DeviceKind::Keyboard,
-                );
-                p.text(
-                    pos2(rect.left() + 12.0, rect.bottom() - 16.0),
-                    egui::Align2::LEFT_CENTER,
-                    &opt.label,
-                    egui::FontId::proportional(13.0),
-                    if selected {
-                        pal().text
-                    } else {
-                        pal().text_muted
-                    },
-                );
-                if resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                    && !selected
-                {
-                    set(out, d, meta.key, opt.value.clone());
-                }
-            }
-        });
-        ui.add_space(gap - ui.spacing().item_spacing.y);
-    }
+    widgets::tile_grid(ui, &meta.options, 108.0, |ui, opt, w| {
+        let selected = current == Some(&opt.value);
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, 84.0), Sense::click());
+        let hover = ui
+            .ctx()
+            .animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+        let sel = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("sel"), selected, 0.18);
+        let p = ui.painter_at(rect.expand(2.0));
+        p.rect_filled(
+            rect,
+            theme::INSET_RADIUS,
+            theme::pal().bg.lerp_to_gamma(pal().surface_hi, hover),
+        );
+        p.rect_stroke(
+            rect,
+            theme::INSET_RADIUS,
+            Stroke::new(
+                1.0 + sel,
+                pal()
+                    .border
+                    .lerp_to_gamma(pal().border_hi, hover)
+                    .lerp_to_gamma(pal().accent, sel),
+            ),
+            egui::StrokeKind::Inside,
+        );
+        let preview =
+            Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(rect.width() - 16.0, 44.0));
+        paint_effect(
+            &p,
+            preview,
+            opt.value.as_str().unwrap_or(""),
+            color,
+            time,
+            d.kind == DeviceKind::Keyboard,
+        );
+        p.text(
+            pos2(rect.left() + 12.0, rect.bottom() - 16.0),
+            egui::Align2::LEFT_CENTER,
+            &opt.label,
+            egui::TextStyle::Button.resolve(ui.style()),
+            if selected {
+                pal().text
+            } else {
+                pal().text_muted
+            },
+        );
+        widgets::feedback(ui, &resp, rect, theme::INSET_RADIUS.into());
+        if resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+            && !selected
+        {
+            set(out, d, meta.key, opt.value.clone());
+        }
+    });
 }
 
 fn hue(h: f32) -> Color32 {
@@ -786,8 +776,8 @@ pub fn chatmix(ui: &mut Ui, d: &DeviceSnapshot, mixer_on: bool) {
         .ctx()
         .animate_value_with_time(resp.id, (1.0 + chat - game) / 2.0, 0.25);
     let p = ui.painter();
-    let body = egui::FontId::proportional(13.5);
-    let small = egui::FontId::proportional(11.5);
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let small = egui::TextStyle::Small.resolve(ui.style());
     for (left_side, name, sink, v) in [
         (true, "Game", "Hako_Game", game),
         (false, "Chat", "Hako_Chat", chat),
@@ -844,8 +834,8 @@ pub fn chatmix(ui: &mut Ui, d: &DeviceSnapshot, mixer_on: bool) {
             track.center().y,
         ),
         8.0,
-        Color32::WHITE,
-        Stroke::new(1.0_f32, pal().border_hi),
+        pal().handle,
+        Stroke::new(1.0_f32, pal().handle_edge),
     );
 }
 
@@ -924,9 +914,9 @@ pub fn dpi(ui: &mut Ui, d: &DeviceSnapshot, meta: &SettingMeta, out: &mut Vec<Ui
         .filter(|m| (min..=max).contains(&(*m as f32)))
     {
         let x = egui::lerp(span, widgets::fraction(mark as f32, min, max, true));
-        let galley = ui
-            .painter()
-            .layout_no_wrap(mark.to_string(), font.clone(), pal().text);
+        let galley =
+            ui.painter()
+                .layout_no_wrap(mark.to_string(), font.clone(), Color32::PLACEHOLDER);
         let hit = Rect::from_center_size(
             pos2(x, row.center().y + 2.0),
             galley.size() + vec2(12.0, 10.0),
@@ -952,6 +942,7 @@ pub fn dpi(ui: &mut Ui, d: &DeviceSnapshot, meta: &SettingMeta, out: &mut Vec<Ui
             galley,
             color,
         );
+        widgets::feedback(ui, &r, hit, 4.0);
         if r.clicked() && !current {
             commit(ui, out, snap(mark as f32));
         }

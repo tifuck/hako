@@ -617,10 +617,12 @@ pub fn say_groups() -> Vec<(&'static str, Vec<&'static ActionSpec>)> {
     groups
 }
 
-/// An edit: sent (checked first), or only shown while a slider is dragged.
+/// Settings are checked before sending, or previewed during a drag.
+/// Actions do not write voice.toml and can run even when it cannot be read.
 enum Edit {
     Send(VoiceOp),
     Preview(VoiceOp),
+    Action(VoiceOp),
 }
 
 /// A slider's outcome as an edit: final on release, preview while dragged.
@@ -709,7 +711,7 @@ fn slider_row(
 ) -> Option<bool> {
     let mut res = None;
     widgets::row(ui, label, hint, |ui| {
-        ui.label(widgets::value_text(text));
+        widgets::readout(ui, text, theme::VALUE_W);
         let resp = widgets::slider(
             ui,
             egui::Slider::new(value, min..=max)
@@ -799,11 +801,15 @@ impl HakoAppUi {
         let st = self.voice.state.clone();
         let mut edits = Vec::new();
         let on = st.as_ref().is_some_and(|s| s.file.enabled);
+        let editable = st.as_ref().is_some_and(|s| s.load_error.is_none());
         ui.horizontal(|ui| {
             ui.set_min_height(theme::CONTROL_H);
             ui.label(egui::RichText::new("Voice").heading().color(pal().text));
             if on {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !editable {
+                        ui.disable();
+                    }
                     let mut v = true;
                     let resp = widgets::switch(ui, &mut v);
                     resp.widget_info(|| {
@@ -843,7 +849,7 @@ impl HakoAppUi {
             ui.colored_label(
                 pal().danger,
                 format!(
-                    "voice.toml could not be read: {e}. Changes are refused until it is fixed."
+                    "voice.toml could not be read: {e}. Voice settings are read-only until it is fixed."
                 ),
             );
             ui.add_space(theme::SPACE_SM);
@@ -854,7 +860,7 @@ impl HakoAppUi {
         }
         if !st.file.enabled {
             widgets::page_transition(ui, ("voice", None::<VoiceTab>));
-            off_card(ui, &mut edits);
+            off_card(ui, editable, &mut edits);
             self.apply_voice(edits, out);
             return None;
         }
@@ -871,24 +877,32 @@ impl HakoAppUi {
         match tab {
             VoiceTab::Dictation => {
                 nav = self.voice_hotkeys(ui, out);
-                self.mic_section(ui, &st, &mut edits);
+                ui.add_enabled_ui(editable, |ui| self.mic_section(ui, &st, &mut edits));
                 output_section(ui, &mut self.voice, &st, &mut edits);
-                sounds_section(ui, &st.file, &mut edits);
+                ui.add_enabled_ui(editable, |ui| sounds_section(ui, &st.file, &mut edits));
             }
             VoiceTab::Model => {
-                recognition_section(ui, &st, &mut edits);
+                ui.add_enabled_ui(editable, |ui| recognition_section(ui, &st, &mut edits));
                 models_section(ui, &mut self.voice, &st, &mut edits);
             }
-            VoiceTab::Text => text_sections(ui, &mut self.voice, &st.file, &mut edits),
+            VoiceTab::Text => {
+                ui.add_enabled_ui(editable, |ui| {
+                    text_sections(ui, &mut self.voice, &st.file, &mut edits)
+                });
+            }
             VoiceTab::Jarvis => {
                 self.jarvis_section(ui, &st, &mut edits, out);
-                self.commands_section(ui, &st, &mut edits, out);
+                ui.add_enabled_ui(editable, |ui| {
+                    self.commands_section(ui, &st, &mut edits, out)
+                });
                 say_section(ui, &st.file);
             }
             VoiceTab::History => history_sections(ui, &st, &mut edits),
             VoiceTab::Advanced => {
-                advanced_sections(ui, &st, &mut edits);
-                alt_section(ui, &st, &mut edits);
+                ui.add_enabled_ui(editable, |ui| {
+                    advanced_sections(ui, &st, &mut edits);
+                    alt_section(ui, &st, &mut edits);
+                });
             }
         }
         self.apply_voice(edits, out);
@@ -904,6 +918,9 @@ impl HakoAppUi {
         let mut send = Vec::new();
         for e in edits {
             match e {
+                Edit::Action(op) => send.push(op),
+                // Losing focus can commit a field just as the error arrives.
+                _ if local.load_error.is_some() => continue,
                 Edit::Preview(op) => apply_voice_settings(&mut local.file, &op),
                 Edit::Send(op) => {
                     let mut next = local.file.clone();
@@ -1123,9 +1140,10 @@ impl HakoAppUi {
                     _ => "The microphone stays open while it listens",
                 };
                 let flipped = ui
-                    .add_enabled_ui(j.enabled || blocker.is_none(), |ui| {
-                        switch_row(ui, "Listen for the wake word", Some(hint), j.enabled)
-                    })
+                    .add_enabled_ui(
+                        st.load_error.is_none() && (j.enabled || blocker.is_none()),
+                        |ui| switch_row(ui, "Listen for the wake word", Some(hint), j.enabled),
+                    )
                     .inner;
                 if let Some(on) = flipped {
                     j.enabled = on;
@@ -1140,6 +1158,9 @@ impl HakoAppUi {
                     widgets::hint(ui, "Not listening right now: Status above says why.");
                 }
                 wake_model_row(ui, st, edits);
+                if st.load_error.is_some() {
+                    ui.disable();
+                }
                 widgets::row(
                     ui,
                     "Wake word",
@@ -1359,7 +1380,7 @@ impl HakoAppUi {
 }
 
 /// Voice is off: what it does and Turn on.
-fn off_card(ui: &mut Ui, edits: &mut Vec<Edit>) {
+fn off_card(ui: &mut Ui, editable: bool, edits: &mut Vec<Edit>) {
     widgets::section(
         ui,
         "Voice is off",
@@ -1372,7 +1393,11 @@ fn off_card(ui: &mut Ui, edits: &mut Vec<Edit>) {
                 ui.label(egui::RichText::new(line).color(pal().text_muted));
             }
             ui.add_space(theme::SPACE_MD);
-            if widgets::primary_button(ui, "Turn on").clicked() {
+            if ui
+                .add_enabled_ui(editable, |ui| widgets::primary_button(ui, "Turn on"))
+                .inner
+                .clicked()
+            {
                 edits.push(Edit::Send(VoiceOp::SetEnabled { on: true }));
             }
         },
@@ -1582,6 +1607,14 @@ fn filters(ui: &mut Ui, f: &mut CatalogFilter) {
     });
 }
 
+fn use_model_button(ui: &mut Ui, st: &VoiceState) -> bool {
+    ui.add_enabled_ui(st.load_error.is_none(), |ui| {
+        widgets::primary_button(ui, "Use")
+    })
+    .inner
+    .clicked()
+}
+
 /// One catalog model: what it is, its quant, and Download / Use / Delete.
 fn model_row(
     ui: &mut Ui,
@@ -1627,23 +1660,16 @@ fn model_row(
                     match inst.map(|i| &i.status) {
                         Some(ModelStatus::Downloading { .. }) => {
                             if widgets::button(ui, "Cancel").clicked() {
-                                edits.push(Edit::Send(VoiceOp::CancelDownload));
+                                edits.push(Edit::Action(VoiceOp::CancelDownload));
                             }
                         }
                         Some(ModelStatus::Ready) | Some(ModelStatus::Corrupt { .. }) => {
                             if v.delete.as_deref() == Some(delete_key.as_str()) {
-                                if widgets::button(ui, "Keep").clicked() {
+                                if widgets::button(ui, "Cancel").clicked() {
                                     v.delete = None;
                                 }
-                                let del = ui.add(
-                                    egui::Button::new(
-                                        egui::RichText::new("Delete").color(pal().on_accent),
-                                    )
-                                    .fill(pal().danger)
-                                    .min_size(vec2(theme::BUTTON_MIN_W, theme::CONTROL_H)),
-                                );
-                                if del.clicked() {
-                                    edits.push(Edit::Send(VoiceOp::DeleteModel {
+                                if widgets::danger_button(ui, "Delete").clicked() {
+                                    edits.push(Edit::Action(VoiceOp::DeleteModel {
                                         id: m.id.clone(),
                                         quant: quant.clone(),
                                     }));
@@ -1661,12 +1687,12 @@ fn model_row(
                                     .inner
                                     .clicked()
                                 {
-                                    edits.push(Edit::Send(VoiceOp::Download {
+                                    edits.push(Edit::Action(VoiceOp::Download {
                                         id: m.id.clone(),
                                         quant: quant.clone(),
                                     }));
                                 }
-                            } else if !in_use && widgets::primary_button(ui, "Use").clicked() {
+                            } else if !in_use && use_model_button(ui, st) {
                                 edits.push(Edit::Send(VoiceOp::SetModel {
                                     model: Some(choice.clone()),
                                 }));
@@ -1680,7 +1706,7 @@ fn model_row(
                                 .inner
                                 .on_disabled_hover_text("One download at a time");
                             if resp.clicked() {
-                                edits.push(Edit::Send(VoiceOp::Download {
+                                edits.push(Edit::Action(VoiceOp::Download {
                                     id: m.id.clone(),
                                     quant: quant.clone(),
                                 }));
@@ -1825,11 +1851,11 @@ fn custom_row(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let key = format!("custom/{}", c.file);
                     if v.delete.as_deref() == Some(key.as_str()) {
-                        if widgets::button(ui, "Keep").clicked() {
+                        if widgets::button(ui, "Cancel").clicked() {
                             v.delete = None;
                         }
-                        if widgets::button(ui, "Delete").clicked() {
-                            edits.push(Edit::Send(VoiceOp::DeleteCustom {
+                        if widgets::danger_button(ui, "Delete").clicked() {
+                            edits.push(Edit::Action(VoiceOp::DeleteCustom {
                                 file: c.file.clone(),
                             }));
                             v.delete = None;
@@ -1837,7 +1863,7 @@ fn custom_row(
                     } else if widgets::button(ui, "Delete…").clicked() {
                         v.delete = Some(key);
                     }
-                    if !in_use && widgets::primary_button(ui, "Use").clicked() {
+                    if !in_use && use_model_button(ui, st) {
                         edits.push(Edit::Send(VoiceOp::SetModel {
                             model: Some(choice.clone()),
                         }));
@@ -1855,11 +1881,8 @@ fn output_section(ui: &mut Ui, v: &mut VoiceUi, st: &VoiceState, edits: &mut Vec
     next.method = v.pending_method.unwrap_or(saved.method);
     let mut send = false;
     let mut preview = None;
-    widgets::section(
-        ui,
-        "Output",
-        |_| {},
-        |ui| {
+    let body = |ui: &mut Ui| {
+        ui.add_enabled_ui(st.load_error.is_none(), |ui| {
             let check = |m: OutputMethod| st.outputs.iter().find(|c| c.method == m);
             let options: Vec<(OutputMethod, String)> = OutputMethod::ALL
                 .iter()
@@ -2001,24 +2024,25 @@ fn output_section(ui: &mut Ui, v: &mut VoiceUi, st: &VoiceState, edits: &mut Vec
                 next.auto_submit = k;
                 send = true;
             }
-            widgets::divider(ui);
-            ui.add_space(theme::SPACE_SM);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Try it").color(pal().text));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if widgets::button(ui, "Clear").clicked() {
-                        v.test_text.clear();
-                    }
-                });
+        });
+        widgets::divider(ui);
+        ui.add_space(theme::SPACE_SM);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Try it").color(pal().text));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::button(ui, "Clear").clicked() {
+                    v.test_text.clear();
+                }
             });
-            ui.add(
-                egui::TextEdit::multiline(&mut v.test_text)
-                    .hint_text("Click here, then dictate with your hotkey")
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(3),
-            );
-        },
-    );
+        });
+        ui.add(
+            egui::TextEdit::multiline(&mut v.test_text)
+                .hint_text("Click here, then dictate with your hotkey")
+                .desired_width(f32::INFINITY)
+                .desired_rows(3),
+        );
+    };
+    widgets::section(ui, "Output", |_| {}, body);
     if send || preview == Some(true) {
         edits.push(Edit::Send(VoiceOp::SetOutput { output: next }));
     } else if preview == Some(false) {
@@ -2335,7 +2359,7 @@ fn history_sections(ui: &mut Ui, st: &VoiceState, edits: &mut Vec<Edit>) {
         "Recent transcripts",
         |ui| {
             if !st.history.is_empty() && widgets::button(ui, "Clear history").clicked() {
-                edits.push(Edit::Send(VoiceOp::ClearHistory));
+                edits.push(Edit::Action(VoiceOp::ClearHistory));
             }
         },
         |ui| history_list(ui, st),
@@ -2345,6 +2369,9 @@ fn history_sections(ui: &mut Ui, st: &VoiceState, edits: &mut Vec<Edit>) {
         "Saving",
         |_| {},
         |ui| {
+            if st.load_error.is_some() {
+                ui.disable();
+            }
             let mut h = st.file.history.clone();
             let mut keep = h.keep as f32;
             let res = slider_row(
@@ -2640,12 +2667,12 @@ fn wake_model_row(ui: &mut Ui, st: &VoiceState, edits: &mut Vec<Edit>) {
                     .inner
                     .on_disabled_hover_text("One download at a time");
                 if resp.clicked() {
-                    edits.push(Edit::Send(VoiceOp::DownloadWake));
+                    edits.push(Edit::Action(VoiceOp::DownloadWake));
                 }
             }
             Some(ModelStatus::Downloading { .. }) => {
                 if widgets::button(ui, "Cancel").clicked() {
-                    edits.push(Edit::Send(VoiceOp::CancelDownload));
+                    edits.push(Edit::Action(VoiceOp::CancelDownload));
                 }
             }
             Some(ModelStatus::Ready) => {
@@ -2657,7 +2684,7 @@ fn wake_model_row(ui: &mut Ui, st: &VoiceState, edits: &mut Vec<Edit>) {
                     .inner
                     .on_disabled_hover_text("One download at a time");
                 if resp.clicked() {
-                    edits.push(Edit::Send(VoiceOp::DownloadWake));
+                    edits.push(Edit::Action(VoiceOp::DownloadWake));
                 }
             }
         }
@@ -2874,7 +2901,7 @@ fn command_editor(
                             if d.keys.is_empty() {
                                 widgets::hint(ui, "None yet");
                             } else {
-                                hotkeys::chord_caps(ui, &d.keys, true, theme::HOTKEY);
+                                hotkeys::chord_caps(ui, &d.keys, true, pal().hotkey);
                             }
                         }
                     },
@@ -3013,4 +3040,50 @@ fn say_section(ui: &mut Ui, f: &VoiceFile) {
             });
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn unreadable_settings_disable_writes_but_not_actions() {
+        let mut app = HakoAppUi::default();
+        app.voice.state = Some(
+            serde_json::from_value(serde_json::json!({
+                "file": VoiceFile::default(),
+                "engine": EngineStatus::Off,
+                "load_error": "invalid voice.toml",
+                "history": [{"at": 1, "model": "test", "text": "hello"}]
+            }))
+            .unwrap(),
+        );
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1000.0, 1100.0])
+            .build_state(
+                |ctx, (app, out): &mut (HakoAppUi, Vec<UiCommand>)| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.voice_page(ui, out));
+                },
+                (app, Vec::new()),
+            );
+        h.run_steps(3);
+        assert!(h.get_by_label("Turn on").is_disabled());
+        let (app, out) = h.state_mut();
+        app.apply_voice(vec![Edit::Send(VoiceOp::SetEnabled { on: true })], out);
+        assert!(!app.voice.state().unwrap().file.enabled);
+        app.voice.state.as_mut().unwrap().file.enabled = true;
+        app.voice.tab = VoiceTab::History;
+        h.run_steps(3);
+        for label in ["Voice", "Keep the audio too"] {
+            assert!(h
+                .get_by_role_and_label(egui::accesskit::Role::CheckBox, label)
+                .is_disabled());
+        }
+        h.get_by_label("Clear history").click();
+        h.run_steps(3);
+        assert!(
+            matches!(h.state().1.as_slice(), [UiCommand::PatchVoice(ops)] if ops == &[VoiceOp::ClearHistory])
+        );
+    }
 }

@@ -5,14 +5,14 @@
 //! is in flight.
 
 use crate::theme::{self, pal};
-use crate::widgets::{self, Tone};
+use crate::widgets::{self, elided, Tone};
 use crate::{aux, HakoAppUi, UiCommand};
 use egui::{pos2, vec2, Color32, Rect, Sense, Stroke, Ui};
 use hako_core::ipc::{AuxEffectKind, MeterTargetSpec};
 use hako_core::mixer::{
-    AudioDevice, ChatMixSide, DeviceDirection, EffectChain, Input, InputKind, MixerOp, MixerState,
-    Output, OutputKind, Scene, Source, MAX_INPUTS, MAX_LABEL, MAX_OUTPUTS, MAX_SOURCES,
-    TRIM_MAX_DB, TRIM_MIN_DB,
+    validate_label, AudioDevice, ChatMixSide, DeviceDirection, EffectChain, Input, InputKind,
+    MixerOp, MixerState, Output, OutputKind, Scene, Source, MAX_INPUTS, MAX_LABEL, MAX_OUTPUTS,
+    MAX_SOURCES, TRIM_MAX_DB, TRIM_MIN_DB,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -177,9 +177,18 @@ pub fn next_output_id(outputs: &[Output], prefix: char) -> Option<String> {
         .find(|id| !outputs.iter().any(|o| &o.id == id))
 }
 
-fn valid_label(label: &str) -> bool {
-    let l = label.trim();
-    !l.is_empty() && l.chars().count() <= MAX_LABEL && !l.chars().any(char::is_control)
+fn label_field(ui: &mut Ui, draft: &mut String) -> egui::Response {
+    let field = widgets::text_field(ui, draft, "Name", ui.available_width());
+    let name = draft.trim();
+    if validate_label(name).is_err() {
+        let message = if name.is_empty() {
+            "Enter a name.".to_string()
+        } else {
+            format!("Use up to {MAX_LABEL} printable characters.")
+        };
+        ui.label(egui::RichText::new(message).small().color(pal().warn));
+    }
+    field
 }
 
 /// A device description cut to a label.
@@ -557,7 +566,13 @@ impl HakoAppUi {
             // `None`: the strip is gone already, and its question with it.
             let answer = label.map_or(Some(false), |label| {
                 let id = egui::Id::new("mixer_remove");
-                widgets::confirm(ui.ctx(), id, &format!("Remove {label}?"), body, "Remove")
+                widgets::confirm_destructive(
+                    ui.ctx(),
+                    id,
+                    &format!("Remove {label}?"),
+                    body,
+                    "Remove",
+                )
             });
             if answer == Some(true) {
                 edits.push(Edit::Send(op));
@@ -923,17 +938,6 @@ fn source_name(s: &Source) -> &str {
     }
 }
 
-/// One line of text cut with "…" to `width`.
-fn elided(ui: &Ui, text: &str, size: f32, color: Color32, width: f32) -> Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::simple_singleline(
-        text.into(),
-        egui::FontId::proportional(size),
-        color,
-    );
-    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
-    ui.fonts(|f| f.layout_job(job))
-}
-
 /// How a lit `chip_button` looks.
 #[derive(Clone, Copy)]
 enum Lit {
@@ -948,8 +952,11 @@ enum Lit {
 /// "Solo on · Clear": a pill that clears every solo.
 fn solo_pill(ui: &mut Ui) -> egui::Response {
     let pill = widgets::pill(ui, "Solo on · Clear", pal().warn);
-    ui.interact(pill.rect, ui.id().with("solo_clear"), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    let resp = ui
+        .interact(pill.rect, ui.id().with("solo_clear"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    widgets::feedback(ui, &resp, pill.rect, pill.rect.height() / 2.0);
+    resp
 }
 
 fn chip_button(
@@ -979,9 +986,10 @@ fn chip_button(
         rect,
         6.0,
         fill,
-        Stroke::new(1.0_f32, stroke),
+        Stroke::new(1.0_f32, if on && hot { pal().text } else { stroke }),
         egui::StrokeKind::Inside,
     );
+    widgets::feedback(ui, &resp, rect, 6.0);
     p.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -1066,7 +1074,11 @@ fn strip_view(
     let (rect, bg) = ui.allocate_exact_size(vec2(STRIP_W, height), Sense::click());
     let bg = bg.on_hover_cursor(egui::CursorIcon::PointingHand);
     let id = egui::Id::new(("mixer_strip", &s.strip));
-    let tint = if s.virt { theme::VIRTUAL } else { pal().accent };
+    let tint = if s.virt {
+        pal().ink(theme::VIRTUAL)
+    } else {
+        pal().accent
+    };
     let fill = if s.virt {
         pal().surface.lerp_to_gamma(theme::VIRTUAL, 0.05)
     } else {
@@ -1080,7 +1092,8 @@ fn strip_view(
         Stroke::new(1.0_f32, pal().border)
     };
     ui.painter()
-        .rect(rect, 12.0, fill, stroke, egui::StrokeKind::Inside);
+        .rect(rect, theme::RADIUS, fill, stroke, egui::StrokeKind::Inside);
+    widgets::feedback(ui, &bg, rect.shrink(2.0), theme::RADIUS.into());
     let inner = rect.shrink2(vec2(PAD, 10.0));
     let p = ui.painter();
     let mut y = inner.top();
@@ -1312,11 +1325,13 @@ pub(crate) fn rename_end(label: &str, draft: &str, lost_focus: bool, escape: boo
     if !lost_focus {
         return RenameEnd::Open;
     }
-    let name = fit_label(draft);
-    if escape || !valid_label(&name) || name == label {
+    let name = draft.trim();
+    if escape || name == label {
         RenameEnd::Cancel
+    } else if validate_label(name).is_err() {
+        RenameEnd::Open
     } else {
-        RenameEnd::Commit(name)
+        RenameEnd::Commit(name.to_string())
     }
 }
 
@@ -1425,7 +1440,12 @@ fn drawer_header(
     let mut end = RenameEnd::Open;
     match drawer.rename.as_mut().filter(|r| &r.strip == key) {
         Some(r) => {
-            let field = widgets::text_field(ui, &mut r.draft, "Name", theme::DROPDOWN_W);
+            let field = ui
+                .vertical(|ui| {
+                    ui.set_width(theme::DROPDOWN_W);
+                    label_field(ui, &mut r.draft)
+                })
+                .inner;
             if r.focused {
                 let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
                 end = rename_end(label, &r.draft, field.lost_focus(), escape);
@@ -1692,19 +1712,6 @@ fn channels(d: &AudioDevice) -> &'static str {
     }
 }
 
-/// A number readout of fixed width, right-aligned (so sliders don't shift).
-fn value_cell(ui: &mut Ui, text: String, width: f32) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
-    ui.painter().text(
-        r.right_center(),
-        egui::Align2::RIGHT_CENTER,
-        text,
-        egui::TextStyle::Body.resolve(ui.style()),
-        pal().text,
-    );
-    resp
-}
-
 fn caption(ui: &mut Ui, text: &str) {
     ui.label(egui::RichText::new(text).size(11.5).color(pal().text_muted));
 }
@@ -1844,7 +1851,7 @@ fn merged_row(
                 mute: !s.mute,
             }));
         }
-        value_cell(ui, fmt_db(s.trim_db), 64.0);
+        widgets::readout(ui, fmt_db(s.trim_db), theme::VALUE_W);
         let mut trim = s.trim_db;
         let resp = widgets::slider(
             ui,
@@ -2002,7 +2009,7 @@ fn capture_controls(
                     .capture_percent
                     .or(d.capture_now)
                     .map_or("—".to_string(), |p| format!("{p}%"));
-                value_cell(ui, value, 40.0).on_hover_text(if s.capture_percent.is_some() {
+                widgets::readout(ui, value, 40.0).on_hover_text(if s.capture_percent.is_some() {
                     "Set on the card while the mixer runs"
                 } else {
                     "The card's own level; drag to have hako set it"
@@ -2110,6 +2117,13 @@ enum DialogEnd {
     Create(MixerOp, Strip),
 }
 
+fn add_ready(ui: &mut Ui, name: &str, device_ready: bool) -> bool {
+    if !device_ready {
+        widgets::hint(ui, "Select a device to continue.");
+    }
+    device_ready && validate_label(name.trim()).is_ok()
+}
+
 fn add_dialog(ctx: &egui::Context, d: &mut Dialog, st: &MixerState) -> DialogEnd {
     let scene = &st.file.live;
     let mut end = DialogEnd::Open;
@@ -2153,7 +2167,7 @@ fn add_dialog(ctx: &egui::Context, d: &mut Dialog, st: &MixerState) -> DialogEnd
                     },
                 );
                 ui.add_space(theme::SPACE_SM);
-                widgets::text_field(ui, name, "Name", 440.0);
+                label_field(ui, name);
                 ui.add_space(theme::SPACE_SM);
                 if !*virt {
                     let devices = capture_devices(st);
@@ -2208,16 +2222,14 @@ fn add_dialog(ctx: &egui::Context, d: &mut Dialog, st: &MixerState) -> DialogEnd
                                 }
                             }
                         });
-                    if valid_label(name) {
-                        widgets::hint(ui, &format!("Node name: {}", new_node_name(name, scene)));
-                    }
                 }
-                let ok = valid_label(name) && (*virt || !picked.is_empty());
-                if ok {
+                if add_ready(ui, name, *virt || !picked.is_empty()) {
                     let label = name.trim().to_string();
                     let kind = if *virt {
+                        let node_name = new_node_name(&label, scene);
+                        widgets::hint(ui, &format!("Node name: {node_name}"));
                         InputKind::Virtual {
-                            node_name: new_node_name(&label, scene),
+                            node_name,
                             apps: picked.clone(),
                         }
                     } else {
@@ -2264,7 +2276,7 @@ fn add_dialog(ctx: &egui::Context, d: &mut Dialog, st: &MixerState) -> DialogEnd
                     },
                 );
                 ui.add_space(theme::SPACE_SM);
-                widgets::text_field(ui, name, "Name", 440.0);
+                label_field(ui, name);
                 ui.add_space(theme::SPACE_SM);
                 if !*virt {
                     let all = sinks(st);
@@ -2288,10 +2300,9 @@ fn add_dialog(ctx: &egui::Context, d: &mut Dialog, st: &MixerState) -> DialogEnd
                             }
                         }
                     });
-                } else if valid_label(name) {
-                    widgets::hint(ui, &format!("Node name: {}", new_node_name(name, scene)));
                 }
-                if let Some(id) = id.filter(|_| valid_label(name) && (*virt || sink.is_some())) {
+                let ready = add_ready(ui, name, *virt || sink.is_some());
+                if let Some(id) = id.filter(|_| ready) {
                     let label = name.trim().to_string();
                     let kind = match sink {
                         Some(s) if !*virt => OutputKind::Hardware {
@@ -2299,9 +2310,11 @@ fn add_dialog(ctx: &egui::Context, d: &mut Dialog, st: &MixerState) -> DialogEnd
                             description: device(st, s)
                                 .map_or_else(String::new, |d| d.description.clone()),
                         },
-                        _ => OutputKind::Virtual {
-                            node_name: new_node_name(&label, scene),
-                        },
+                        _ => {
+                            let node_name = new_node_name(&label, scene);
+                            widgets::hint(ui, &format!("Node name: {node_name}"));
+                            OutputKind::Virtual { node_name }
+                        }
                     };
                     create = Some((
                         MixerOp::PutOutput {
@@ -2713,14 +2726,29 @@ mod tests {
             Commit("Desk".into())
         );
         assert_eq!(rename_end("Voice", "Desk", true, true), Cancel);
-        // Unchanged or empty: nothing to send.
         assert_eq!(rename_end("Voice", "Voice ", true, false), Cancel);
-        assert_eq!(rename_end("Voice", "  ", true, false), Cancel);
-        // Too long is cut to what a label holds.
-        let Commit(long) = rename_end("Voice", &"x".repeat(80), true, false) else {
-            panic!("a long name is cut, not refused");
-        };
-        assert_eq!(long.chars().count(), MAX_LABEL);
+        let limit = "é".repeat(MAX_LABEL);
+        for invalid in ["  ", "Desk\tMic", &"x".repeat(80), &format!("{limit}x")] {
+            assert_eq!(rename_end("Voice", invalid, true, false), Open);
+            assert_eq!(rename_end("Voice", invalid, true, true), Cancel);
+        }
+        assert_eq!(rename_end("Voice", &limit, true, false), Commit(limit));
+    }
+
+    #[test]
+    fn disabled_add_explains_name_and_device_requirements() {
+        use egui_kittest::kittest::Queryable;
+        let h = egui_kittest::Harness::new_ui(|ui| {
+            for mut draft in ["  ".to_string(), "é".repeat(MAX_LABEL + 1)] {
+                label_field(ui, &mut draft);
+                assert!(!add_ready(ui, &draft, true));
+            }
+            assert!(!add_ready(ui, "Desk", false));
+            assert!(add_ready(ui, &"é".repeat(MAX_LABEL), true));
+        });
+        h.get_by_label("Enter a name.");
+        h.get_by_label("Use up to 32 printable characters.");
+        h.get_by_label("Select a device to continue.");
     }
 
     #[test]

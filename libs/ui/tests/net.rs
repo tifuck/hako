@@ -241,11 +241,11 @@ fn forget_needs_a_second_click() {
     one.peers.truncate(1);
     one.requests.clear();
     let out = drive(app(Some(one.clone()), true), |h| {
-        h.get_by_label("Forget").click();
+        h.get_by_label("Forget…").click();
     });
     assert!(patches(&out).is_empty(), "{out:?}");
     let out = drive(app(Some(one), true), |h| {
-        h.get_by_label("Forget").click();
+        h.get_by_label("Forget…").click();
         h.run_steps(2);
         h.get_by_label("Cancel");
         h.get_by_label("Forget").click();

@@ -24,6 +24,10 @@ pub struct Palette {
     pub text: Color32,
     pub text_muted: Color32,
     pub text_faint: Color32,
+    pub hotkey: Color32,
+    pub handle: Color32,
+    pub handle_edge: Color32,
+    pub handle_shadow: Color32,
     pub stage: Color32,
     pub deck: Color32,
     pub deck_edge: Color32,
@@ -64,7 +68,11 @@ pub const THEMES: [Theme; 4] = [
             danger: rgb(248, 113, 113),
             text: rgb(244, 245, 247),
             text_muted: rgb(158, 161, 171),
-            text_faint: rgb(108, 111, 121),
+            text_faint: rgb(137, 141, 152),
+            hotkey: rgb(244, 114, 182),
+            handle: Color32::WHITE,
+            handle_edge: rgb(108, 111, 121),
+            handle_shadow: Color32::from_black_alpha(72),
             stage: rgb(0, 0, 0),
             deck: rgb(15, 16, 19),
             deck_edge: rgb(46, 49, 58),
@@ -92,7 +100,11 @@ pub const THEMES: [Theme; 4] = [
             danger: rgb(248, 113, 113),
             text: rgb(236, 238, 243),
             text_muted: rgb(150, 156, 170),
-            text_faint: rgb(100, 106, 120),
+            text_faint: rgb(139, 146, 161),
+            hotkey: rgb(244, 114, 182),
+            handle: rgb(242, 244, 248),
+            handle_edge: rgb(112, 120, 133),
+            handle_shadow: Color32::from_black_alpha(72),
             stage: rgb(9, 10, 12),
             deck: rgb(21, 23, 28),
             deck_edge: rgb(52, 56, 68),
@@ -120,7 +132,11 @@ pub const THEMES: [Theme; 4] = [
             danger: rgb(251, 113, 133),
             text: rgb(246, 242, 255),
             text_muted: rgb(172, 160, 202),
-            text_faint: rgb(118, 106, 146),
+            text_faint: rgb(151, 140, 180),
+            hotkey: rgb(79, 214, 251),
+            handle: rgb(246, 242, 255),
+            handle_edge: rgb(122, 110, 150),
+            handle_shadow: Color32::from_black_alpha(72),
             stage: rgb(6, 4, 12),
             deck: rgb(21, 16, 35),
             deck_edge: rgb(66, 52, 98),
@@ -141,14 +157,18 @@ pub const THEMES: [Theme; 4] = [
             surface_hover: rgb(229, 232, 237),
             border: rgb(222, 225, 230),
             border_hi: rgb(194, 199, 208),
-            accent: rgb(10, 116, 240),
+            accent: rgb(5, 96, 203),
             on_accent: rgb(255, 255, 255),
-            ok: rgb(22, 150, 72),
-            warn: rgb(196, 128, 0),
+            ok: rgb(12, 112, 55),
+            warn: rgb(145, 88, 0),
             danger: rgb(214, 40, 40),
             text: rgb(17, 19, 24),
             text_muted: rgb(82, 88, 101),
-            text_faint: rgb(128, 134, 146),
+            text_faint: rgb(96, 102, 115),
+            hotkey: rgb(170, 32, 107),
+            handle: Color32::WHITE,
+            handle_edge: rgb(81, 91, 108),
+            handle_shadow: Color32::from_black_alpha(32),
             stage: rgb(231, 234, 239),
             deck: rgb(250, 251, 252),
             deck_edge: rgb(190, 196, 206),
@@ -177,15 +197,27 @@ pub fn pal() -> &'static Palette {
     &current().palette
 }
 
-// Binding-mode hues read the same on every theme (remap uses the accent).
+// Assignment and virtual-strip hues need darker ink on light surfaces.
+impl Palette {
+    pub fn ink(&self, color: Color32) -> Color32 {
+        if self.dark {
+            return color;
+        }
+        match color {
+            MODE_REPEAT => rgb(161, 71, 9),
+            MODE_MACRO => rgb(102, 61, 184),
+            MODE_OFF => rgb(127, 76, 86),
+            _ => color,
+        }
+    }
+}
+
 pub const MODE_REPEAT: Color32 = rgb(251, 146, 60);
 pub const MODE_MACRO: Color32 = rgb(167, 139, 250);
-pub const MODE_OFF: Color32 = rgb(160, 120, 128);
-/// Keys and buttons that are part of an app hotkey (Voice, ...).
-pub const HOTKEY: Color32 = rgb(244, 114, 182);
+pub const MODE_OFF: Color32 = rgb(181, 137, 147);
 /// Mixer: virtual strips and B (virtual microphone) outputs; hardware ones
 /// use the accent.
-pub const VIRTUAL: Color32 = rgb(167, 139, 250);
+pub const VIRTUAL: Color32 = MODE_MACRO;
 pub const ON_VIRTUAL: Color32 = rgb(20, 13, 38);
 
 // ── Spacing ──────────────────────────────────────────────────────
@@ -197,6 +229,7 @@ pub const SPACE_XL: f32 = 32.0;
 
 /// Cards; controls use `CONTROL_RADIUS`.
 pub const RADIUS: u8 = 12;
+pub const INSET_RADIUS: u8 = 10;
 pub const CONTROL_RADIUS: u8 = 8;
 pub const ROW_H: f32 = 48.0;
 /// Height shared by buttons, dropdowns, text fields and segmented controls.
@@ -207,7 +240,7 @@ pub const DROPDOWN_W: f32 = 200.0;
 pub const BUTTON_MIN_W: f32 = 84.0;
 /// Slider track and value readout in settings rows (meters reuse them).
 pub const SLIDER_W: f32 = 220.0;
-pub const VALUE_W: f32 = 64.0;
+pub const VALUE_W: f32 = 80.0;
 
 /// Seconds for page / panel transitions.
 pub const ANIM: f32 = 0.18;
@@ -223,7 +256,7 @@ pub fn apply(ctx: &egui::Context) {
     v.window_fill = p.surface;
     v.window_stroke = Stroke::new(1.0_f32, p.border_hi);
     v.window_corner_radius = CornerRadius::same(RADIUS);
-    v.menu_corner_radius = CornerRadius::same(10);
+    v.menu_corner_radius = CornerRadius::same(INSET_RADIUS);
     v.window_shadow = egui::Shadow {
         offset: [0, 10],
         blur: 28,
@@ -309,7 +342,7 @@ pub fn inset() -> Frame {
     Frame::new()
         .fill(p.bg)
         .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(INSET_RADIUS))
         .inner_margin(Margin::same(12))
 }
 

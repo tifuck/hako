@@ -285,7 +285,7 @@ pub const THEMES: [TopbarTheme; 7] = [
             text: "#c0caf5",
             value: "#a9b1d6",
             sub: "#9aa5ce",
-            muted: "#787c99",
+            muted: "#8084a1",
             faint: "#565f89",
             track: "#ffffff",
             cpu: "#7dcfff",

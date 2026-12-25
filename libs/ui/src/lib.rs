@@ -342,7 +342,7 @@ impl HakoAppUi {
         let open = ui.memory(|m| m.is_popup_open(popup_id));
         let resp = ui
             .add_enabled_ui(st.is_some(), |ui| {
-                widgets::dropdown_button(ui, &label, PROFILE_MENU_W, open)
+                widgets::dropdown_button(ui, &label, MODIFIED, PROFILE_MENU_W, open)
             })
             .inner;
         if resp.clicked() {
@@ -368,8 +368,6 @@ impl HakoAppUi {
                     let active = current.as_deref() == Some(p.as_str());
                     let x_w = 24.0;
                     let h = ui.spacing().interact_size.y;
-                    let row = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(inner, h));
-                    let hot = ui.rect_contains_pointer(row);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         let apply = ui
@@ -382,10 +380,6 @@ impl HakoAppUi {
                         if apply.clicked() {
                             out.push(UiCommand::ApplyProfile(p.clone()));
                             ui.memory_mut(|m| m.close_popup());
-                        }
-                        // Shown under the pointer only; the question follows.
-                        if !hot {
-                            ui.set_opacity(0.0);
                         }
                         let tip = format!("Delete {p}");
                         if widgets::icon_button(ui, x_w, &tip, true, widgets::icon_close).clicked()
@@ -406,25 +400,33 @@ impl HakoAppUi {
                         ui.memory_mut(|m| m.close_popup());
                     }
                 }
-                ui.horizontal(|ui| {
-                    let save_w = 80.0;
-                    let field_w = inner - save_w - ui.spacing().item_spacing.x;
-                    let edit = widgets::text_field(ui, draft, "New profile", field_w);
-                    let valid = valid_profile_name(draft);
-                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let save = ui
-                        .add_enabled(
-                            valid,
-                            egui::Button::new("Save as…")
-                                .min_size(egui::vec2(save_w, theme::CONTROL_H)),
-                        )
-                        .clicked();
-                    if valid && (save || enter) {
-                        out.push(UiCommand::SaveProfile(draft.trim().to_string()));
-                        draft.clear();
-                        ui.memory_mut(|m| m.close_popup());
-                    }
-                });
+                let duplicate = ui
+                    .horizontal(|ui| {
+                        let save_w = 80.0;
+                        let field_w = inner - save_w - ui.spacing().item_spacing.x;
+                        let edit = widgets::text_field(ui, draft, "New profile", field_w);
+                        let duplicate = profiles.iter().any(|p| p == draft.trim());
+                        let valid = st.is_some() && valid_profile_name(draft) && !duplicate;
+                        let enter =
+                            edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let save = ui
+                            .add_enabled(
+                                valid,
+                                egui::Button::new("Save as")
+                                    .min_size(egui::vec2(save_w, theme::CONTROL_H)),
+                            )
+                            .clicked();
+                        if valid && (save || enter) {
+                            out.push(UiCommand::SaveProfile(draft.trim().to_string()));
+                            draft.clear();
+                            ui.memory_mut(|m| m.close_popup());
+                        }
+                        duplicate
+                    })
+                    .inner;
+                if duplicate {
+                    ui.colored_label(pal().warn, "Name already in use. Choose a new name or use Update for the current profile.");
+                }
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(4, 0))
                     .show(ui, |ui| {
@@ -441,7 +443,7 @@ impl HakoAppUi {
         // A profile that is gone (or the daemon) takes its question with it.
         delete.take_if(|d| !profiles.contains(d));
         if let Some(name) = delete.clone() {
-            let answer = widgets::confirm(
+            let answer = widgets::confirm_destructive(
                 ui.ctx(),
                 egui::Id::new("profile_delete"),
                 &format!("Delete profile “{name}”?"),
@@ -469,134 +471,145 @@ impl HakoAppUi {
                     .inner_margin(egui::Margin::symmetric(12, 18)),
             )
             .show(ctx, |ui| {
-                ui.label(theme::eyebrow("Devices"));
-                ui.add_space(theme::SPACE_SM);
-                let Some(st) = &self.state else {
-                    widgets::hint(ui, "Waiting for daemon…");
-                    return;
-                };
-                let mut devices = st.devices.clone();
-                devices.sort_by_key(|d| kind_order(d.kind));
-
-                // Highlight is painted behind the entries and slides between them.
-                let highlight = ui.painter().add(egui::Shape::Noop);
-                let mut target = None;
-                if devices.is_empty() {
-                    widgets::hint(ui, "No supported devices found.");
-                }
-                for d in &devices {
-                    let selected = !self.show_settings
-                        && !self.show_mixer
-                        && !self.show_net
-                        && !self.show_voice
-                        && !self.show_topbar
-                        && self.selected.as_ref() == Some(&d.id);
-                    let resp = rail_entry(ui, d, selected);
-                    if selected {
-                        target = Some(resp.rect);
-                    }
-                    if resp.clicked() {
-                        self.selected = Some(d.id.clone());
-                        self.show_settings = false;
-                        self.show_mixer = false;
-                        self.show_net = false;
-                        self.show_voice = false;
-                        self.show_topbar = false;
-                    }
-                }
-
-                ui.add_space(theme::SPACE_LG);
-                ui.label(theme::eyebrow("Audio"));
-                ui.add_space(theme::SPACE_SM);
-                let selected = self.show_mixer && !self.show_settings;
-                let (status, dot) = self.mixer.rail_status();
-                let resp = rail_item(ui, selected, "Mixer", &status, dot, widgets::icon_mixer);
-                if selected {
-                    target = Some(resp.rect);
-                }
-                if resp.clicked() {
-                    if !selected {
-                        out.push(UiCommand::GetMixer);
-                    }
-                    self.show_mixer = true;
-                    self.show_net = false;
-                    self.show_voice = false;
-                    self.show_topbar = false;
-                    self.show_settings = false;
-                }
-                let selected = self.show_net && !self.show_settings;
-                let (status, dot) = self.net.rail_status();
-                let resp = rail_item(ui, selected, "Network", &status, dot, net::icon_network);
-                if selected {
-                    target = Some(resp.rect);
-                }
-                if resp.clicked() {
-                    if !selected {
-                        out.push(UiCommand::GetNet);
-                    }
-                    self.show_net = true;
-                    self.show_mixer = false;
-                    self.show_voice = false;
-                    self.show_topbar = false;
-                    self.show_settings = false;
-                }
-                let selected = self.show_voice && !self.show_settings;
-                let (status, dot) = self.voice.rail_status();
-                let resp = rail_item(ui, selected, "Voice", &status, dot, voice::icon_mic);
-                if selected {
-                    target = Some(resp.rect);
-                }
-                if resp.clicked() {
-                    if !selected {
-                        out.push(UiCommand::GetVoice);
-                        out.push(UiCommand::GetHotkeys);
-                    }
-                    self.show_voice = true;
-                    self.show_mixer = false;
-                    self.show_net = false;
-                    self.show_topbar = false;
-                    self.show_settings = false;
-                }
-
-                ui.add_space(theme::SPACE_LG);
-                ui.label(theme::eyebrow("Desktop"));
-                ui.add_space(theme::SPACE_SM);
-                let selected = self.show_topbar && !self.show_settings;
-                let (status, dot) = self.topbar_rail_status();
-                let resp = rail_item(ui, selected, "Top bar", &status, dot, topbar::icon_topbar);
-                if selected {
-                    target = Some(resp.rect);
-                }
-                if resp.clicked() {
-                    if st.topbar.as_ref().is_some_and(|s| s.unsupported.is_none()) {
-                        out.push(UiCommand::CheckTopbar);
-                    }
-                    self.show_topbar = true;
-                    self.show_mixer = false;
-                    self.show_net = false;
-                    self.show_voice = false;
-                    self.show_settings = false;
-                }
-                if let Some(r) = target {
-                    let y = ui.ctx().animate_value_with_time(
-                        egui::Id::new("rail_hl"),
-                        r.top(),
-                        theme::ANIM,
-                    );
-                    let hl = egui::Rect::from_min_size(egui::pos2(r.left(), y), r.size());
-                    let bar = egui::Rect::from_min_size(
-                        hl.min + egui::vec2(0.0, 14.0),
-                        egui::vec2(3.0, hl.height() - 28.0),
-                    );
-                    ui.painter().set(
-                        highlight,
-                        egui::Shape::Vec(vec![
-                            egui::Shape::rect_filled(hl, 10.0, pal().surface_hi),
-                            egui::Shape::rect_filled(bar, 2.0, pal().accent),
-                        ]),
-                    );
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt("navigation")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.rail_contents(ui, out);
+                    });
             });
+    }
+
+    fn rail_contents(&mut self, ui: &mut egui::Ui, out: &mut Vec<UiCommand>) {
+        ui.label(theme::eyebrow("Devices"));
+        ui.add_space(theme::SPACE_SM);
+        let Some(st) = &self.state else {
+            widgets::hint(ui, "Waiting for daemon…");
+            return;
+        };
+        let mut devices = st.devices.clone();
+        devices.sort_by_key(|d| kind_order(d.kind));
+
+        // Highlight is painted behind the entries and slides between them.
+        let highlight = ui.painter().add(egui::Shape::Noop);
+        let mut target = None;
+        if devices.is_empty() {
+            widgets::hint(ui, "No supported devices found.");
+        }
+        for d in &devices {
+            let selected = !self.show_settings
+                && !self.show_mixer
+                && !self.show_net
+                && !self.show_voice
+                && !self.show_topbar
+                && self.selected.as_ref() == Some(&d.id);
+            let resp = rail_entry(ui, d, selected);
+            if selected {
+                target = Some(resp.rect);
+            }
+            if resp.clicked() {
+                self.selected = Some(d.id.clone());
+                self.show_settings = false;
+                self.show_mixer = false;
+                self.show_net = false;
+                self.show_voice = false;
+                self.show_topbar = false;
+            }
+        }
+
+        ui.add_space(theme::SPACE_LG);
+        ui.label(theme::eyebrow("Audio"));
+        ui.add_space(theme::SPACE_SM);
+        let selected = self.show_mixer && !self.show_settings;
+        let (status, dot) = self.mixer.rail_status();
+        let resp = rail_item(ui, selected, "Mixer", &status, dot, widgets::icon_mixer);
+        if selected {
+            target = Some(resp.rect);
+        }
+        if resp.clicked() {
+            if !selected {
+                out.push(UiCommand::GetMixer);
+            }
+            self.show_mixer = true;
+            self.show_net = false;
+            self.show_voice = false;
+            self.show_topbar = false;
+            self.show_settings = false;
+        }
+        let selected = self.show_net && !self.show_settings;
+        let (status, dot) = self.net.rail_status();
+        let resp = rail_item(ui, selected, "Network", &status, dot, net::icon_network);
+        if selected {
+            target = Some(resp.rect);
+        }
+        if resp.clicked() {
+            if !selected {
+                out.push(UiCommand::GetNet);
+            }
+            self.show_net = true;
+            self.show_mixer = false;
+            self.show_voice = false;
+            self.show_topbar = false;
+            self.show_settings = false;
+        }
+        let selected = self.show_voice && !self.show_settings;
+        let (status, dot) = self.voice.rail_status();
+        let resp = rail_item(ui, selected, "Voice", &status, dot, voice::icon_mic);
+        if selected {
+            target = Some(resp.rect);
+        }
+        if resp.clicked() {
+            if !selected {
+                out.push(UiCommand::GetVoice);
+                out.push(UiCommand::GetHotkeys);
+            }
+            self.show_voice = true;
+            self.show_mixer = false;
+            self.show_net = false;
+            self.show_topbar = false;
+            self.show_settings = false;
+        }
+
+        ui.add_space(theme::SPACE_LG);
+        ui.label(theme::eyebrow("Desktop"));
+        ui.add_space(theme::SPACE_SM);
+        let selected = self.show_topbar && !self.show_settings;
+        let (status, dot) = self.topbar_rail_status();
+        let resp = rail_item(ui, selected, "Top bar", &status, dot, topbar::icon_topbar);
+        if selected {
+            target = Some(resp.rect);
+        }
+        if resp.clicked() {
+            if st.topbar.as_ref().is_some_and(|s| s.unsupported.is_none()) {
+                out.push(UiCommand::CheckTopbar);
+            }
+            self.show_topbar = true;
+            self.show_mixer = false;
+            self.show_net = false;
+            self.show_voice = false;
+            self.show_settings = false;
+        }
+        if let Some(r) = target {
+            let origin = ui.max_rect().top();
+            let y = origin
+                + ui.ctx().animate_value_with_time(
+                    egui::Id::new("rail_hl"),
+                    r.top() - origin,
+                    theme::ANIM,
+                );
+            let hl = egui::Rect::from_min_size(egui::pos2(r.left(), y), r.size());
+            let bar = egui::Rect::from_min_size(
+                hl.min + egui::vec2(0.0, 14.0),
+                egui::vec2(3.0, hl.height() - 28.0),
+            );
+            ui.painter().set(
+                highlight,
+                egui::Shape::Vec(vec![
+                    egui::Shape::rect_filled(hl, theme::INSET_RADIUS, pal().surface_hi),
+                    egui::Shape::rect_filled(bar, 2.0, pal().accent),
+                ]),
+            );
+        }
     }
 
     /// Open a device's Bindings page with a hotkey's keys highlighted.
@@ -682,7 +695,11 @@ fn rail_item(
         .animate_bool_with_time(resp.id, resp.hovered() && !selected, 0.12);
     let p = ui.painter();
     if hover > 0.0 {
-        p.rect_filled(rect, 10.0, pal().surface_hi.gamma_multiply(0.6 * hover));
+        p.rect_filled(
+            rect,
+            theme::INSET_RADIUS,
+            pal().surface_hi.gamma_multiply(0.6 * hover),
+        );
     }
     let icon_rect = egui::Rect::from_center_size(
         rect.left_center() + egui::vec2(26.0, 0.0),
@@ -698,23 +715,38 @@ fn rail_item(
         },
     );
     let x = rect.left() + 52.0;
-    p.text(
-        egui::pos2(x, rect.top() + 20.0),
-        egui::Align2::LEFT_CENTER,
+    let color = if selected {
+        pal().text
+    } else {
+        pal().text.gamma_multiply(0.85)
+    };
+    let label = widgets::elided(
+        ui,
         name,
-        egui::FontId::proportional(13.5),
-        if selected {
-            pal().text
-        } else {
-            pal().text.gamma_multiply(0.85)
-        },
+        egui::TextStyle::Body.resolve(ui.style()).size,
+        color,
+        rect.right() - x - theme::SPACE_SM,
     );
+    let resp = if label.elided {
+        resp.on_hover_text(name)
+    } else {
+        resp
+    };
+    p.galley(
+        egui::pos2(x, rect.top() + 20.0 - label.size().y / 2.0),
+        label,
+        color,
+    );
+    widgets::feedback(ui, &resp, rect.shrink(3.0), theme::INSET_RADIUS.into());
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
     p.circle_filled(egui::pos2(x + 3.0, rect.top() + 39.0), 3.0, dot);
     p.text(
         egui::pos2(x + 12.0, rect.top() + 39.0),
         egui::Align2::LEFT_CENTER,
         status,
-        egui::FontId::proportional(11.5),
+        egui::TextStyle::Small.resolve(ui.style()),
         pal().text_muted,
     );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -728,6 +760,8 @@ fn valid_profile_name(name: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
 }
 
+const MODIFIED: &str = " (modified)";
+
 /// The profile picker's text: the last applied or saved profile, marked once
 /// a setting changed since.
 fn profile_label(st: Option<&HubState>) -> String {
@@ -736,7 +770,7 @@ fn profile_label(st: Option<&HubState>) -> String {
             .as_ref()
             .map(|p| (p, s.last_profile_modified))
     }) {
-        Some((p, true)) => format!("{p} (modified)"),
+        Some((p, true)) => format!("{p}{MODIFIED}"),
         Some((p, false)) => p.clone(),
         None => "No profile".into(),
     }
@@ -1061,7 +1095,7 @@ impl HakoAppUi {
                     },
                 );
                 widgets::divider(ui);
-                widgets::row(ui, "Reload device state", None, |ui| {
+                widgets::row(ui, "Refresh devices", None, |ui| {
                     if ui
                         .add_enabled_ui(online, |ui| widgets::button(ui, "Refresh"))
                         .inner
@@ -1342,7 +1376,7 @@ fn device_header(ui: &mut egui::Ui, d: &DeviceSnapshot) {
     // reading and gauge on one line with the label under it.
     let p = ui.painter();
     let big = egui::FontId::proportional(17.0);
-    let small = egui::FontId::proportional(11.5);
+    let small = egui::TextStyle::Small.resolve(ui.style());
     let gauge = egui::vec2(26.0, 12.0);
     let mut x = rect.right();
     for b in d.batteries.iter().rev() {
@@ -1537,123 +1571,112 @@ fn menu_heading(ui: &mut egui::Ui, text: &str) {
 
 /// Theme cards with a miniature of each palette.
 fn theme_picker(ui: &mut egui::Ui, selected: &mut String) {
-    let gap = theme::SPACE_MD;
-    let n = theme::THEMES.len();
-    let cols = (((ui.available_width() + gap) / (168.0 + gap)).floor() as usize).clamp(2, n);
-    let w = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
-    let current = theme::current().id;
-    for row in theme::THEMES.chunks(cols) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for t in row {
-                let active = t.id == current;
-                let (rect, resp) =
-                    ui.allocate_exact_size(egui::vec2(w, 112.0), egui::Sense::click());
-                let hot = ui
-                    .ctx()
-                    .animate_bool_with_time(resp.id, resp.hovered(), 0.12);
-                let p = ui.painter();
-                let c = &t.palette;
-                // Miniature: rail, a card with a title, a line and an accent control.
-                let shot = egui::Rect::from_min_size(rect.min, egui::vec2(w, 76.0));
-                p.rect_filled(shot, 10.0, c.bg);
-                let rail = egui::Rect::from_min_size(shot.min, egui::vec2(w * 0.24, 76.0));
-                p.rect_filled(
-                    rail,
-                    egui::CornerRadius {
-                        nw: 10,
-                        sw: 10,
-                        ne: 0,
-                        se: 0,
-                    },
-                    c.rail,
-                );
-                p.rect_filled(
-                    egui::Rect::from_min_size(
-                        rail.min + egui::vec2(6.0, 12.0),
-                        egui::vec2(rail.width() - 12.0, 8.0),
-                    ),
-                    3.0,
-                    c.surface_hi,
-                );
-                let card = egui::Rect::from_min_max(
-                    egui::pos2(rail.right() + 8.0, shot.top() + 10.0),
-                    egui::pos2(shot.right() - 8.0, shot.bottom() - 10.0),
-                );
-                p.rect_filled(card, 6.0, c.surface);
-                p.rect_stroke(
-                    card,
-                    6.0,
-                    egui::Stroke::new(1.0_f32, c.border),
-                    egui::StrokeKind::Inside,
-                );
-                let line = |y: f32, len: f32, col: egui::Color32| {
-                    p.rect_filled(
-                        egui::Rect::from_min_size(
-                            egui::pos2(card.left() + 8.0, card.top() + y),
-                            egui::vec2(card.width() * len, 5.0),
-                        ),
-                        2.5,
-                        col,
-                    );
-                };
-                line(9.0, 0.45, c.text);
-                line(21.0, 0.7, c.text_faint);
-                let track = egui::Rect::from_min_size(
-                    egui::pos2(card.left() + 8.0, card.bottom() - 15.0),
-                    egui::vec2(card.width() - 16.0, 4.0),
-                );
-                p.rect_filled(track, 2.0, c.surface_hover);
-                p.rect_filled(
-                    egui::Rect::from_min_size(track.min, egui::vec2(track.width() * 0.6, 4.0)),
-                    2.0,
-                    c.accent,
-                );
-                p.circle_filled(
-                    egui::pos2(track.left() + track.width() * 0.6, track.center().y),
-                    4.5,
-                    c.accent,
-                );
-                let ring = if active {
-                    pal().accent
-                } else {
-                    pal().border.lerp_to_gamma(pal().border_hi, hot)
-                };
-                p.rect_stroke(
-                    shot,
-                    10.0,
-                    egui::Stroke::new(if active { 2.0_f32 } else { 1.0 }, ring),
-                    egui::StrokeKind::Outside,
-                );
-                p.text(
-                    egui::pos2(rect.left() + 2.0, rect.bottom() - 12.0),
-                    egui::Align2::LEFT_CENTER,
-                    t.label,
-                    egui::FontId::proportional(13.5),
-                    if active { pal().text } else { pal().text_muted },
-                );
-                if active {
-                    let check = egui::Rect::from_center_size(
-                        egui::pos2(rect.right() - 9.0, rect.bottom() - 12.0),
-                        egui::vec2(16.0, 16.0),
-                    );
-                    p.circle_filled(check.center(), 8.0, pal().accent);
-                    let s = egui::Stroke::new(1.6_f32, pal().on_accent);
-                    let m = check.center();
-                    p.line_segment([m + egui::vec2(-4.0, 0.0), m + egui::vec2(-1.0, 3.0)], s);
-                    p.line_segment([m + egui::vec2(-1.0, 3.0), m + egui::vec2(4.0, -3.0)], s);
-                }
-                if resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                    && !active
-                {
-                    *selected = t.id.to_string();
-                }
-            }
-        });
-        ui.add_space(gap - ui.spacing().item_spacing.y);
-    }
+    widgets::tile_grid(ui, &theme::THEMES, 168.0, |ui, t, w| {
+        let active = t.id == theme::current().id;
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 112.0), egui::Sense::click());
+        let hot = ui
+            .ctx()
+            .animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+        let p = ui.painter();
+        let c = &t.palette;
+        // Miniature: rail, a card with a title, a line and an accent control.
+        let shot = egui::Rect::from_min_size(rect.min, egui::vec2(w, 76.0));
+        p.rect_filled(shot, theme::INSET_RADIUS, c.bg);
+        let rail = egui::Rect::from_min_size(shot.min, egui::vec2(w * 0.24, 76.0));
+        p.rect_filled(
+            rail,
+            egui::CornerRadius {
+                nw: theme::INSET_RADIUS,
+                sw: theme::INSET_RADIUS,
+                ne: 0,
+                se: 0,
+            },
+            c.rail,
+        );
+        p.rect_filled(
+            egui::Rect::from_min_size(
+                rail.min + egui::vec2(6.0, 12.0),
+                egui::vec2(rail.width() - 12.0, 8.0),
+            ),
+            3.0,
+            c.surface_hi,
+        );
+        let card = egui::Rect::from_min_max(
+            egui::pos2(rail.right() + 8.0, shot.top() + 10.0),
+            egui::pos2(shot.right() - 8.0, shot.bottom() - 10.0),
+        );
+        p.rect_filled(card, 6.0, c.surface);
+        p.rect_stroke(
+            card,
+            6.0,
+            egui::Stroke::new(1.0_f32, c.border),
+            egui::StrokeKind::Inside,
+        );
+        let line = |y: f32, len: f32, col: egui::Color32| {
+            p.rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(card.left() + 8.0, card.top() + y),
+                    egui::vec2(card.width() * len, 5.0),
+                ),
+                2.5,
+                col,
+            );
+        };
+        line(9.0, 0.45, c.text);
+        line(21.0, 0.7, c.text_faint);
+        let track = egui::Rect::from_min_size(
+            egui::pos2(card.left() + 8.0, card.bottom() - 15.0),
+            egui::vec2(card.width() - 16.0, 4.0),
+        );
+        p.rect_filled(track, 2.0, c.surface_hover);
+        p.rect_filled(
+            egui::Rect::from_min_size(track.min, egui::vec2(track.width() * 0.6, 4.0)),
+            2.0,
+            c.accent,
+        );
+        p.circle_filled(
+            egui::pos2(track.left() + track.width() * 0.6, track.center().y),
+            4.5,
+            c.accent,
+        );
+        let ring = if active {
+            pal().accent
+        } else {
+            pal().border.lerp_to_gamma(pal().border_hi, hot)
+        };
+        p.rect_stroke(
+            shot,
+            theme::INSET_RADIUS,
+            egui::Stroke::new(if active { 2.0_f32 } else { 1.0 }, ring),
+            egui::StrokeKind::Outside,
+        );
+        p.text(
+            egui::pos2(rect.left() + 2.0, rect.bottom() - 12.0),
+            egui::Align2::LEFT_CENTER,
+            t.label,
+            egui::TextStyle::Button.resolve(ui.style()),
+            if active { pal().text } else { pal().text_muted },
+        );
+        if active {
+            let check = egui::Rect::from_center_size(
+                egui::pos2(rect.right() - 9.0, rect.bottom() - 12.0),
+                egui::vec2(16.0, 16.0),
+            );
+            p.circle_filled(check.center(), 8.0, pal().accent);
+            let s = egui::Stroke::new(1.6_f32, pal().on_accent);
+            let m = check.center();
+            p.line_segment([m + egui::vec2(-4.0, 0.0), m + egui::vec2(-1.0, 3.0)], s);
+            p.line_segment([m + egui::vec2(-1.0, 3.0), m + egui::vec2(4.0, -3.0)], s);
+        }
+        widgets::feedback(ui, &resp, rect, theme::INSET_RADIUS.into());
+        if resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+            && !active
+        {
+            *selected = t.id.to_string();
+        }
+    });
 }
 
 // ── Helpers ──────────────────────────────────────────────────────

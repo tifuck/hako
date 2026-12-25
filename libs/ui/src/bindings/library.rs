@@ -75,7 +75,7 @@ fn items(cx: &Cx, category: usize) -> Vec<(String, Action, Color32)> {
             let mut v = vec![(
                 "New macro…".to_string(),
                 Action::NewMacro,
-                theme::MODE_MACRO,
+                pal().ink(theme::MODE_MACRO),
             )];
             v.extend(
                 cx.remaps
@@ -86,14 +86,18 @@ fn items(cx: &Cx, category: usize) -> Vec<(String, Action, Color32)> {
                         (
                             format!("Macro on {} · {} steps", key_name(b.source), b.steps.len()),
                             Action::MacroFrom(b.source),
-                            theme::MODE_MACRO,
+                            pal().ink(theme::MODE_MACRO),
                         )
                     }),
             );
             v
         }
         _ => vec![
-            ("Disable".to_string(), Action::Disable, theme::MODE_OFF),
+            (
+                "Disable".to_string(),
+                Action::Disable,
+                pal().ink(theme::MODE_OFF),
+            ),
             ("Default".to_string(), Action::Default, pal().text_muted),
         ],
     }

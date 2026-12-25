@@ -652,7 +652,7 @@ impl eframe::App for App {
                 UiCommand::Refresh => ClientCmd::Call(
                     Method::GetState,
                     serde_json::Value::Null,
-                    Feedback::loud("Device state reloaded", "Couldn't reload devices"),
+                    Feedback::loud("Devices refreshed", "Couldn't refresh devices"),
                 ),
                 UiCommand::SetConfig { before, after } => ClientCmd::Call(
                     Method::SetConfig,
