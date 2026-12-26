@@ -191,12 +191,6 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// The request was answered with an error frame, as opposed to a timeout
-/// or I/O error (which a later retry may get past).
-pub fn refused(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<Refused>().is_some()
-}
-
 /// No answer from the device: a timeout, an I/O error, or the HID++ 1.0
 /// error its receiver sends while the device is off or out of reach
 /// (0x04 connect failed, 0x09 resource error). G HUB retries exactly these
@@ -382,6 +376,34 @@ pub fn parse_pairing(bolt: bool, reply: &[u8; 20]) -> Option<(u16, u8)> {
         (u16::from_be_bytes([d[3], d[4]]), d[7] & 0x0f)
     };
     (wpid != 0).then_some((wpid, kind))
+}
+
+/// A ROOT ping identifies no device. Only a fresh pairing register can
+/// authorize a write through a shared slot. Discovery retries a lost slot.
+pub fn check_pairing(
+    dev: &mut Option<HidrawDevice>,
+    slot: u8,
+    bolt: bool,
+    short: bool,
+    expected: u16,
+    other: &mut dyn FnMut(&[u8]),
+) -> Result<()> {
+    let sub = pairing_sub(bolt, slot);
+    let reply = read_long_register(
+        dev.as_mut().context("device closed")?,
+        REG_RECEIVER_INFO,
+        sub,
+        short,
+        other,
+    );
+    if let Ok(r) = &reply {
+        if parse_pairing(bolt, r).map(|(wpid, _)| wpid) == Some(expected) {
+            return Ok(());
+        }
+    }
+    *dev = None;
+    reply.with_context(|| format!("cannot verify receiver slot {slot}"))?;
+    bail!("receiver slot {slot} no longer holds {expected:04x}")
 }
 
 /// HID++ 1.0 device kind (pairing register) → hako kind.
@@ -1159,6 +1181,28 @@ mod tests {
         let _master = receiver.join().unwrap();
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(events, [LinkEvent::Link { disconnect: false }]);
+    }
+
+    #[test]
+    fn a_replaced_slot_releases_the_old_adapter() {
+        use std::io::{Read, Write};
+        let (mut master, path) = fake_node();
+        let mut dev = Some(HidrawDevice::open(&path).unwrap());
+        let receiver = std::thread::spawn(move || {
+            for pid in [0x40a8u16, 0x408e] {
+                let mut req = [0; 7];
+                master.read_exact(&mut req).unwrap();
+                let mut reply = [0; 20];
+                reply[..5].copy_from_slice(&[0x11, 0xff, 0x83, REG_RECEIVER_INFO, 0x20]);
+                reply[7..9].copy_from_slice(&pid.to_be_bytes());
+                master.write_all(&reply).unwrap();
+            }
+            master
+        });
+        check_pairing(&mut dev, 1, false, true, 0x40a8, &mut |_| {}).unwrap();
+        assert!(check_pairing(&mut dev, 1, false, true, 0x40a8, &mut |_| {}).is_err());
+        assert!(dev.is_none());
+        receiver.join().unwrap();
     }
 
     #[test]

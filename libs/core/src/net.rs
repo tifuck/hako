@@ -104,6 +104,9 @@ pub struct Peer {
     /// beacon is heard, also after a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<SocketAddr>,
+    /// Keep unknown per-peer settings on edits and reconnects.
+    #[serde(flatten)]
+    pub extra: toml::Table,
 }
 
 fn default_jitter() -> u32 {
@@ -404,6 +407,7 @@ mod tests {
             key: KEY.into(),
             jitter_ms: DEFAULT_JITTER_MS,
             address: None,
+            extra: toml::Table::new(),
         }
     }
 
@@ -491,6 +495,33 @@ mod tests {
         invalid("newer version", &|f| f.version = NET_VERSION + 1);
         invalid("port 0", &|f| f.port = 0);
         invalid("discovery port", &|f| f.port = DISCOVERY_PORT);
+    }
+
+    #[test]
+    fn peer_settings_survive_an_edit_and_a_new_address() {
+        let text = format!(
+            "version = 1\n[[peers]]\nid = '{}'\nname = 'Desktop'\nkey = '{KEY}'\n\
+             future = true\n[peers.output]\nchannels = [1, 2]\n",
+            peer_id(KEY)
+        );
+        let mut file: NetFile = toml::from_str(&text).unwrap();
+        file.apply(&NetOp::SetJitter {
+            id: peer_id(KEY),
+            jitter_ms: 20,
+        })
+        .unwrap();
+        let text = toml::to_string_pretty(&file).unwrap();
+        let mut file: NetFile = toml::from_str(&text).unwrap();
+        let mut moved = peer();
+        moved.address = Some("192.168.1.20:47821".parse().unwrap());
+        file.trust(moved).unwrap();
+        let text = toml::to_string_pretty(&file).unwrap();
+        let back: toml::Table = toml::from_str(&text).unwrap();
+        let saved = &back["peers"][0];
+        assert_eq!(saved["future"].as_bool(), Some(true));
+        assert_eq!(saved["output"]["channels"][1].as_integer(), Some(2));
+        assert_eq!(saved["address"].as_str(), Some("192.168.1.20:47821"));
+        assert_eq!(saved["jitter_ms"].as_integer(), Some(20));
     }
 
     #[test]

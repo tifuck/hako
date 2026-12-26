@@ -65,11 +65,11 @@ enum Cmd {
 }
 
 /// `mixer.toml` as the daemon has it, ahead of the disk while a fader
-/// drag's write is pending (`dirty`: since when).
+/// drag's write is pending (`dirty`: since when and the disk version it edited).
 #[derive(Default)]
 struct FileCache {
     file: Option<MixerFile>,
-    dirty: Option<Instant>,
+    dirty: Option<(Instant, MixerFile)>,
     /// The last failed write's error, pushed once until a write succeeds.
     failed: Option<String>,
     /// Daemon stop: the file is final, edits are refused.
@@ -95,7 +95,7 @@ impl Shared {
     /// The current file: the cache while a write is pending, else the disk.
     fn file(&self) -> Result<MixerFile> {
         let mut cache = lock(&self.cache);
-        if let (Some(_), Some(file)) = (cache.dirty, &cache.file) {
+        if let (Some(_), Some(file)) = (&cache.dirty, &cache.file) {
             return Ok(file.clone());
         }
         let file = load_mixer(&self.paths)?;
@@ -103,21 +103,38 @@ impl Shared {
         Ok(file)
     }
 
+    /// A pending drag is based on an older read. Refuse to replace another
+    /// writer's layout, including on a structural edit that flushes the drag.
+    fn save(&self, base: &MixerFile, next: MixerFile) -> Result<MixerFile> {
+        let (file, ()) = update_mixer(&self.paths, |disk| {
+            if disk != base && hako_core::mixer::mixer_path(&self.paths).try_exists()? {
+                anyhow::bail!(
+                    "mixer.toml changed outside hakod; restart to use the external edits"
+                );
+            }
+            *disk = next;
+            Ok(())
+        })?;
+        Ok(file)
+    }
+
     /// Write a pending fader change once it is `WRITE_DELAY` old (`now`: at once).
     fn flush(&self, now: bool) {
         let mut cache = lock(&self.cache);
-        let (Some(since), Some(file)) = (cache.dirty, cache.file.clone()) else {
+        let FileCache {
+            dirty: Some((since, base)),
+            file: Some(file),
+            ..
+        } = &mut *cache
+        else {
             return;
         };
         if !now && since.elapsed() < WRITE_DELAY {
             return;
         }
-        if let Err(e) = update_mixer(&self.paths, |f| {
-            *f = file;
-            Ok(())
-        }) {
+        if let Err(e) = self.save(base, file.clone()) {
             // Still pending: retried after another `WRITE_DELAY`.
-            cache.dirty = Some(Instant::now());
+            *since = Instant::now();
             let error = format!("{e:#}");
             if is_new_error(&mut cache.failed, Some(&error)) {
                 warn!("mixer.toml: {error}");
@@ -198,7 +215,6 @@ impl MixerService {
                     warn!("mixer.toml: {e:#}");
                 }
                 let file = migrate(&shared.paths, &audio, file);
-                let file = scenes_to_profiles(&shared.paths, file);
                 let _ = tx.send(Cmd::Apply(file, None));
             }
             Err(e) => {
@@ -289,11 +305,15 @@ impl MixerService {
             if cache.stopped {
                 return Err(PatchError::Io(anyhow::anyhow!("hakod is shutting down")));
             }
-            let current = match (cache.dirty, &cache.file) {
-                (Some(_), Some(file)) => file.clone(),
-                _ => load_mixer(&self.shared.paths).map_err(PatchError::Io)?,
+            let disk;
+            let current = match (&cache.dirty, &cache.file) {
+                (Some(_), Some(file)) => file,
+                _ => {
+                    disk = load_mixer(&self.shared.paths).map_err(PatchError::Io)?;
+                    &disk
+                }
             };
-            let (mut next, fresh) = changed(current)?;
+            let (mut next, fresh) = changed(current.clone())?;
             if fresh {
                 // Another edit got in between: made (outside the lock) and retried.
                 let Some(layout) = made.take() else {
@@ -303,14 +323,12 @@ impl MixerService {
                 next.live = layout;
             }
             if later {
-                cache.dirty.get_or_insert_with(Instant::now);
+                if cache.dirty.is_none() {
+                    cache.dirty = Some((Instant::now(), current.clone()));
+                }
             } else {
-                next = update_mixer(&self.shared.paths, |f| {
-                    *f = next.clone();
-                    Ok(())
-                })
-                .map_err(PatchError::Io)?
-                .0;
+                let base = cache.dirty.as_ref().map_or(current, |(_, file)| file);
+                next = self.shared.save(base, next).map_err(PatchError::Io)?;
                 cache.dirty = None;
             }
             cache.file = Some(next.clone());
@@ -385,9 +403,10 @@ fn starter(
     audio: &AudioService,
     line_in: (bool, Option<u8>),
 ) -> Result<Scene> {
-    let (devices, default_sink) =
-        devices_now(&[]).context("the starter layout needs the audio devices")?;
     let aux = load_app_config(paths).map(|c| c.aux).unwrap_or_default();
+    let (devices, default_sink) =
+        devices_now(&[], line_in.0.then_some(aux.capture_name_regex.as_str()))
+            .context("the starter layout needs the audio devices")?;
     let headset = audio.chatmix_sink();
     let live = starter_scene(&Detected {
         devices: &devices,
@@ -473,11 +492,12 @@ fn fill_line_in_capture(file: &mut MixerFile, line_in: &Source) -> bool {
 }
 
 /// Turn the mixer on with the starter layout when the line-in was on before
-/// it (see `migrates`); `file` as it is otherwise.
+/// it (see `migrates`). Move saved scenes to profiles only after their
+/// line-in settings are in place: a failed read must be retried there too.
 fn migrate(paths: &ConfigPaths, audio: &AudioService, file: MixerFile) -> MixerFile {
     let line_in = legacy_line_in(paths);
     if !line_in.0 || file.line_in_moved {
-        return file;
+        return scenes_to_profiles(paths, file);
     }
     let fresh = migrates(line_in.0, &file);
     // ponytail: no line-in device yet (PipeWire still starting) retries at
@@ -505,9 +525,8 @@ fn migrate(paths: &ConfigPaths, audio: &AudioService, file: MixerFile) -> MixerF
         if fresh {
             f.enabled = true;
             f.live = live;
-        } else {
-            fill_line_in_capture(f, &source);
         }
+        fill_line_in_capture(f, &source);
         f.line_in_moved = true;
         Ok(())
     }) {
@@ -517,7 +536,7 @@ fn migrate(paths: &ConfigPaths, audio: &AudioService, file: MixerFile) -> MixerF
             } else {
                 info!("mixer: line-in was on: its jack and capture level moved onto the mixer's line-in source");
             }
-            file
+            scenes_to_profiles(paths, file)
         }
         Err(e) => {
             warn!("mixer: moving line-in into the mixer: {e:#}");
@@ -1784,6 +1803,35 @@ mod tests {
             Err(PatchError::Kept(_))
         ));
         mixer.shutdown();
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn pending_faders_never_replace_an_external_layout() {
+        let paths = paths("external-drag");
+        let (mixer, _events) = service(&paths);
+        mixer.patch(&[b1()]).unwrap();
+        mixer
+            .patch(&[MixerOp::SetOutputGain {
+                output: "B1".into(),
+                gain_db: -9.0,
+            }])
+            .unwrap();
+        let (external, ()) = update_mixer(&paths, |file| {
+            file.live.outputs[0].label = "External".into();
+            Ok(())
+        })
+        .unwrap();
+        mixer.shared.flush(true);
+        assert_eq!(load_mixer(&paths).unwrap(), external);
+        assert!(lock(&mixer.shared.cache).dirty.is_some());
+        let mute = MixerOp::SetOutputMute {
+            output: "B1".into(),
+            mute: true,
+        };
+        assert!(matches!(mixer.patch(&[mute]), Err(PatchError::Io(_))));
+        mixer.shutdown();
+        assert_eq!(load_mixer(&paths).unwrap(), external);
         let _ = std::fs::remove_dir_all(&paths.root);
     }
 

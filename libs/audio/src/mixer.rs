@@ -525,13 +525,28 @@ fn end(node: &str, channel: &str) -> End {
     (node.to_string(), channel.to_string())
 }
 
+/// Disconnect obsolete paths before live trims, faders or jacks change.
+/// Dropping a handle queues the unlink on the same engine as the Props.
+fn prepare<T>(
+    links: &mut HashMap<(End, End), T>,
+    running: &BTreeMap<StripKey, StripDef>,
+    wanted: &[(StripKey, StripDef)],
+    paths: Vec<(End, End, StripKey)>,
+) -> (Vec<StripKey>, Vec<(StripKey, Step)>) {
+    let keep: HashSet<_> = paths.into_iter().map(|(from, to, _)| (from, to)).collect();
+    links.retain(|ends, _| keep.contains(ends));
+    plan(running, wanted)
+}
+
 /// Links `scene` wants between running strips (`up`) and its devices, each
 /// with the strip it belongs to; plus a problem per absent device.
 fn wanted_links(
     scene: &Scene,
     up: &BTreeMap<StripKey, StripDef>,
     graph: &Graph,
+    cards: &BTreeMap<String, CardClaim>,
 ) -> (Vec<(End, End, StripKey)>, Vec<StripProblem>) {
+    let requests = wanted_cards(scene);
     let mut links = Vec::new();
     let mut problems = Vec::new();
     let stereo = |from: &str, to: &str, key: &StripKey, links: &mut Vec<_>| {
@@ -560,6 +575,19 @@ fn wanted_links(
                     problems.push(problem(&input.id, format!("{name} is not connected")));
                     continue;
                 };
+                if let Some((_, _, want)) = requests.iter().find(|(node, ..)| node == &source.node)
+                {
+                    if !card_ready(&source.node, want, graph, cards) {
+                        problems.push(problem(
+                            &input.id,
+                            format!("{}: capture settings not applied", source.node),
+                        ));
+                        continue;
+                    }
+                } else if cards.contains_key(&source.node) {
+                    // Still waiting to restore this node's original jack.
+                    continue;
+                }
                 for (channel, aux) in [(left, 2 * i), (right, 2 * i + 1)] {
                     links.push((
                         end(&source.node, &channel),
@@ -699,25 +727,29 @@ pub fn apps() -> Result<Vec<String>> {
 pub fn devices(created: &[&str]) -> Result<(Vec<DeviceInfo>, Option<String>)> {
     let (mut list, default_sink) =
         engine()?.with_graph(|graph| (device_list(graph, created), graph.default_sink.clone()));
-    read_cards(&mut list, read_controls);
+    read_cards(&mut list);
     Ok((list, default_sink))
 }
 
-/// [`devices`] with every capture card read now (`amixer`, seconds at
-/// worst), not once a background read is in: for a layout made from them.
-pub fn devices_now(created: &[&str]) -> Result<(Vec<DeviceInfo>, Option<String>)> {
+/// The starter layout needs the enabled legacy line-in's card now, not
+/// once a background read is in. Other devices need no capture settings.
+pub fn devices_now(
+    created: &[&str],
+    line_in: Option<&str>,
+) -> Result<(Vec<DeviceInfo>, Option<String>)> {
     let (mut list, default_sink) =
         engine()?.with_graph(|graph| (device_list(graph, created), graph.default_sink.clone()));
-    read_cards(&mut list, read_now);
+    if let Some(pattern) = line_in {
+        read_line_in(&mut list, pattern)?;
+    }
     Ok((list, default_sink))
 }
 
-/// Each ALSA capture device's card controls and level as `read` has them
-/// (`None`: shown without).
-fn read_cards(list: &mut [DeviceInfo], read: impl Fn(&str, &str) -> Option<CardRead>) {
+/// Each ALSA capture device's card controls and level as cached.
+fn read_cards(list: &mut [DeviceInfo]) {
     for info in list {
         if let (DeviceDirection::Source, Some(card)) = (info.device.direction, &info.alsa_card) {
-            let Some((controls, level)) = read(&info.device.node, card) else {
+            let Some((controls, level)) = read_controls(&info.device.node, card) else {
                 continue;
             };
             (info.device.inputs, info.device.capture) = controls;
@@ -728,11 +760,26 @@ fn read_cards(list: &mut [DeviceInfo], read: impl Fn(&str, &str) -> Option<CardR
     }
 }
 
-/// The card's controls and level, read now unless cached.
-fn read_now(node: &str, card: &str) -> Option<CardRead> {
-    let controls = capture_controls(node, card).ok()?;
-    let level = controls.1.then(|| capture_level(node, card)).flatten();
-    Some((controls, level))
+/// A failed read is not a card without controls: don't commit a migration
+/// without its jack and level. The next start can try again.
+fn read_line_in(list: &mut [DeviceInfo], pattern: &str) -> Result<()> {
+    let re = Regex::new(pattern)?;
+    let Some(info) = list.iter_mut().find(|info| {
+        info.device.direction == DeviceDirection::Source
+            && validate_node_name(&info.device.node).is_ok()
+            && re.is_match(&info.device.node)
+    }) else {
+        return Ok(());
+    };
+    if let Some(card) = &info.alsa_card {
+        let dev = &mut info.device;
+        (dev.inputs, dev.capture) =
+            capture_controls(&dev.node, card).context("reading the line-in card's controls")?;
+        if dev.capture {
+            dev.capture_now = capture_level(&dev.node, card);
+        }
+    }
+    Ok(())
 }
 
 /// (node, card) pairs a background thread is reading (`read_controls`).
@@ -1270,7 +1317,7 @@ fn cycle_mg_xu(engine: &Engine, id: u32, key: &str, original: u32) -> Result<()>
 type CardWant = (Option<String>, Option<u8>);
 
 /// What a source wants of its capture card: `(node, input id, settings)`,
-/// the first source of each node with any (two inputs can't both set one).
+/// merging complementary requests (Scene::validate rejects conflicts).
 fn wanted_cards(scene: &Scene) -> Vec<(String, String, CardWant)> {
     let mut wanted: Vec<(String, String, CardWant)> = Vec::new();
     for input in &scene.inputs {
@@ -1279,12 +1326,41 @@ fn wanted_cards(scene: &Scene) -> Vec<(String, String, CardWant)> {
         };
         for s in sources {
             let want = (s.alsa_input.clone(), s.capture_percent);
-            if want != (None, None) && !wanted.iter().any(|(node, ..)| *node == s.node) {
+            if let Some((_, _, settings)) = wanted.iter_mut().find(|(node, ..)| *node == s.node) {
+                if want.0.is_some() {
+                    settings.0 = want.0;
+                }
+                settings.1 = want.1.or(settings.1);
+            } else if want != (None, None) {
                 wanted.push((s.node.clone(), input.id.clone(), want));
             }
         }
     }
     wanted
+}
+
+/// One node may hold the settings for another on the same card. Never
+/// trust a claim for a previous instance of that node.
+fn card_ready(
+    node: &str,
+    want: &CardWant,
+    graph: &Graph,
+    cards: &BTreeMap<String, CardClaim>,
+) -> bool {
+    let card_of = |name| {
+        let id = graph.node_id(name)?;
+        Some((id, alsa_card(&graph.nodes.get(&id)?.props)?))
+    };
+    let Some((_, card)) = card_of(node) else {
+        return false;
+    };
+    cards.iter().any(|(holder, claim)| {
+        claim.card == card
+            && claim.applied == *want
+            && claim.error.is_none()
+            && claim.release_error.is_none()
+            && card_of(holder).is_some_and(|(id, current)| id == claim.node_id && current == card)
+    })
 }
 
 /// A capture card a source's settings were applied to.
@@ -1806,7 +1882,9 @@ impl MixerGraph {
             .iter()
             .map(|(key, strip)| (key.clone(), strip.def.clone()))
             .collect();
-        let (remove, steps) = plan(&running, &wanted);
+        let paths = engine.with_graph(|graph| wanted_links(scene, &running, graph, &self.cards).0);
+        // Dropping obsolete links sends requests; never do it under the graph lock.
+        let (remove, steps) = prepare(&mut self.links, &running, &wanted, paths);
         for key in remove {
             if let Some(mut strip) = self.strips.remove(&key) {
                 info!("mixer: removing {}", strip.def.playback);
@@ -1814,6 +1892,7 @@ impl MixerGraph {
             }
         }
         let mut build = Vec::new();
+        let mut failed_controls = BTreeSet::new();
         for ((key, step), (_, def)) in steps.into_iter().zip(wanted) {
             let strip = self.strips.get_mut(&key);
             match (step, strip) {
@@ -1835,7 +1914,8 @@ impl MixerGraph {
                     match result {
                         Ok(()) => strip.def = def,
                         Err(error) => {
-                            problems.push(problem(&key.1, format!("live update: {error:#}")))
+                            problems.push(problem(&key.1, format!("live update: {error:#}")));
+                            failed_controls.insert(key);
                         }
                     }
                 }
@@ -1858,14 +1938,14 @@ impl MixerGraph {
                 .and_then(|id| engine.set_props(id, fader_pod(gain, mute, 2)?));
             match result {
                 Ok(()) => strip.fader = Some((gain, mute)),
-                Err(error) => problems.push(problem(&key.1, format!("fader: {error:#}"))),
+                Err(error) => {
+                    problems.push(problem(&key.1, format!("fader: {error:#}")));
+                    failed_controls.insert(key);
+                }
             }
         }
 
         self.sync_headroom(engine, scene, &mut problems);
-        self.sync_links(engine, scene, &mut problems);
-        self.sync_resume(engine, scene);
-        self.sync_apps(engine, scene, &mut problems);
         let wanted = wanted_cards(scene);
         let present: HashMap<String, (u32, String)> = engine.with_graph(|graph| {
             wanted
@@ -1879,6 +1959,9 @@ impl MixerGraph {
                 .collect()
         });
         problems.extend(self.sync_cards(&wanted, &present));
+        self.sync_links(engine, scene, &failed_controls, &mut problems);
+        self.sync_resume(engine, scene);
+        self.sync_apps(engine, scene, &mut problems);
         problems.extend(self.strips.iter().filter_map(|((_, id), strip)| {
             strip.error.as_ref().map(|error| problem(id, error.clone()))
         }));
@@ -2008,10 +2091,17 @@ impl MixerGraph {
 
     /// Make the links the scene wants that are missing (a device appeared, a
     /// strip was rebuilt) and drop the rest.
-    fn sync_links(&mut self, engine: &Engine, scene: &Scene, problems: &mut Vec<StripProblem>) {
-        let up = self.linkable();
+    fn sync_links(
+        &mut self,
+        engine: &Engine,
+        scene: &Scene,
+        failed_controls: &BTreeSet<StripKey>,
+        problems: &mut Vec<StripProblem>,
+    ) {
+        let mut up = self.linkable();
+        up.retain(|key, _| !failed_controls.contains(key));
         let (wanted, missing, alive) = engine.with_graph(|graph| {
-            let (links, missing) = wanted_links(scene, &up, graph);
+            let (links, missing) = wanted_links(scene, &up, graph, &self.cards);
             let resolved: Vec<_> = links
                 .into_iter()
                 .map(|(from, to, key)| {
@@ -2360,6 +2450,8 @@ impl MixerGraph {
             let current = self.cards.get(node);
             if let Some(c) = current.filter(|c| {
                 c.node_id == *id
+                    && c.card == *card
+                    && c.release_error.is_none()
                     && match &c.retry {
                         // Not again before its time, unless the settings changed.
                         Some((failed, at)) => failed == want && Instant::now() < *at,
@@ -2373,7 +2465,9 @@ impl MixerGraph {
             // The card's own input is still the one from before hako's (a
             // PipeWire restart leaves hako's selection on the card).
             let (applied, mut previous) = match self.cards.remove(node) {
-                Some(c) if c.card == *card && c.node_id == *id => (c.applied, c.previous),
+                Some(c) if c.card == *card && c.node_id == *id && c.release_error.is_none() => {
+                    (c.applied, c.previous)
+                }
                 Some(c) if c.card == *card => ((None, None), c.previous),
                 _ => ((None, None), None),
             };
@@ -2423,7 +2517,10 @@ impl MixerGraph {
                     done.0 = None;
                 }
             }
-            if applied.1 != want.1 {
+            if !errors.is_empty() {
+                // Don't adjust the gain of a jack we couldn't switch away from.
+                done.1 = applied.1;
+            } else if applied.1 != want.1 {
                 if let Some(Err(e)) = want.1.map(|p| set_capture_percent(card, p)) {
                     errors.push(format!("capture level: {e:#}"));
                     done.1 = None;
@@ -3285,6 +3382,28 @@ mod tests {
         assert!(amixer_calls().is_empty());
     }
 
+    #[test]
+    fn a_failed_line_in_read_blocks_migration_until_it_recovers() {
+        let node = "hako-test-legacy-line";
+        let mut line = info(node, DeviceDirection::Source, "70");
+        line.alsa_card = Some("7".into());
+        let mut devices = [line];
+        let key = (node.to_string(), "7".to_string());
+        let failed = ("card busy".into(), Instant::now() + CARD_RETRY);
+        CARD_CONTROLS
+            .lock()
+            .unwrap()
+            .insert(key.clone(), ((vec![], false), Some(failed)));
+        assert!(read_line_in(&mut devices, node).is_err());
+        CARD_CONTROLS.lock().unwrap().remove(&key);
+        read_line_in(&mut devices, node).unwrap();
+        assert!(devices[0].device.inputs.contains(&"Line".into()));
+        assert!(devices[0].device.capture);
+        devices[0].alsa_card = Some("8".into());
+        read_line_in(&mut devices, node).unwrap();
+        assert!(devices[0].device.inputs.is_empty() && !devices[0].device.capture);
+    }
+
     /// The starter layout's line-in reads its card now: its jack and level
     /// are set even on a first listing.
     #[test]
@@ -3294,7 +3413,7 @@ mod tests {
         line.alsa_card = Some("7".into());
         let mut devices = [line];
         amixer_calls();
-        read_cards(&mut devices, read_now);
+        read_line_in(&mut devices, "hako-test-starter-line").unwrap();
         assert!(!amixer_calls().is_empty(), "read on this thread");
         assert!(devices[0].device.inputs.contains(&"Line".to_string()));
         assert!(devices[0].device.capture && devices[0].device.capture_now.is_some());
@@ -3605,6 +3724,78 @@ mod tests {
         let (defs, problems) = strip_defs(&scene, &test_naming(), 256, |_| false);
         assert!(!defs.iter().any(|(k, _)| k.1 == "desk"));
         assert_eq!(problems, [problem("desk", "no source selected")]);
+    }
+
+    #[test]
+    fn a_source_waits_for_its_jack_and_level_before_linking() {
+        let mut layout = scene();
+        let InputKind::Hardware { sources } = &mut layout.inputs[1].kind else {
+            unreachable!()
+        };
+        sources[0].alsa_input = Some("Line".into());
+        sources[1].node = "mic-a".into();
+        sources[1].capture_percent = Some(66);
+        let up = defs(&layout).into_iter().collect();
+        let graph = graph_with(&[("mic-a", "Audio/Source", &[("api.alsa.card", "7")])]);
+        let linked = |m: &MixerGraph| {
+            wanted_links(&layout, &up, &graph, &m.cards)
+                .0
+                .iter()
+                .filter(|(from, ..)| from.0 == "mic-a")
+                .count()
+        };
+        let mut mixer = MixerGraph::new(test_naming(), 256);
+        let present = HashMap::from([("mic-a".into(), (1, "7".into()))]);
+        let wanted = wanted_cards(&layout);
+        assert_eq!(wanted[0].2, (Some("Line".into()), Some(66)));
+        assert_eq!(linked(&mixer), 0);
+        crate::tests::SSET_FAILS.set(true);
+        let problems = mixer.sync_cards(&wanted, &present);
+        crate::tests::SSET_FAILS.set(false);
+        assert!(!problems.is_empty());
+        assert_eq!(linked(&mixer), 0);
+        let claim = mixer.cards.get_mut("mic-a").unwrap();
+        claim.retry.as_mut().unwrap().1 = Instant::now();
+        assert!(mixer.sync_cards(&wanted, &present).is_empty());
+        assert_eq!(linked(&mixer), 4);
+        mixer.cards.get_mut("mic-a").unwrap().node_id = 2;
+        assert_eq!(linked(&mixer), 0);
+        mixer.sync_cards(&[], &present);
+    }
+
+    #[test]
+    fn stale_links_are_gone_before_live_controls_change() {
+        let mut before = scene();
+        let InputKind::Hardware { sources } = &mut before.inputs[1].kind else {
+            unreachable!()
+        };
+        sources[0].mute = true;
+        let running = defs(&before).into_iter().collect();
+        let graph = graph_with(&[
+            ("mic-a", "Audio/Source", &[]),
+            ("mic-b", "Audio/Source", &[]),
+            ("headset", "Audio/Sink", &[]),
+        ]);
+        let cards = BTreeMap::new();
+        let mut links: HashMap<_, _> = wanted_links(&before, &running, &graph, &cards)
+            .0
+            .into_iter()
+            .map(|(from, to, _)| ((from, to), ()))
+            .collect();
+        let mut after = scene();
+        let InputKind::Hardware { sources } = &mut after.inputs[1].kind else {
+            unreachable!()
+        };
+        sources[0] = source("mic-c");
+        after.inputs[1].routes.remove(1);
+        let paths = wanted_links(&after, &running, &graph, &cards).0;
+        let (_, steps) = prepare(&mut links, &running, &defs(&after), paths);
+        assert!(steps.contains(&((Side::Input, "desk".into()), Step::Update)));
+        // The new trim unmutes slot 0. Neither the old muted mic nor the
+        // removed virtual mic route may still be connected at that point.
+        assert!(!links.keys().any(|(from, _)| from.0 == "mic-a"));
+        assert!(!links.keys().any(|(_, to)| to.0 == "hako-test-x-out_B1"));
+        assert!(links.keys().any(|(from, _)| from.0 == "mic-b"));
     }
 
     #[test]
@@ -4102,7 +4293,7 @@ mod tests {
                 channel: "MONO".into(),
             },
         );
-        let (links, problems) = wanted_links(&scene, &up, &graph);
+        let (links, problems) = wanted_links(&scene, &up, &graph, &BTreeMap::new());
         assert!(problems.is_empty(), "{problems:?}");
         let has = |from: (&str, &str), to: (&str, &str)| {
             links
@@ -4141,7 +4332,7 @@ mod tests {
         let mut down = up.clone();
         down.remove(&(Side::Output, "B1".into()));
         let graph = graph_with(&[("mic-a", "Audio/Source", &[])]);
-        let (links, problems) = wanted_links(&scene, &down, &graph);
+        let (links, problems) = wanted_links(&scene, &down, &graph, &BTreeMap::new());
         assert_eq!(
             problems,
             [
@@ -4247,7 +4438,7 @@ mod tests {
         assert!(!up[&(Side::Output, "B1".to_string())].mono);
         let config = strip_config(a1, &test_naming(), &Plugins::default()).unwrap();
         assert!(config.contains("control = { \"Gain 1\" = 0.5 \"Gain 2\" = 0.5 }"));
-        let (links, _) = wanted_links(&scene, &up, &graph);
+        let (links, _) = wanted_links(&scene, &up, &graph, &BTreeMap::new());
         let to_sink: Vec<_> = links.iter().filter(|(_, t, _)| t.0 == "headset").collect();
         assert_eq!(to_sink.len(), 1, "{to_sink:?}");
         assert_eq!(to_sink[0].0, end("hako-test-x-out_A1.play", "FL"));

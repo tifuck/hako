@@ -189,7 +189,8 @@ Discord or OBS their own virtual microphones. Every strip has one volume (its
 fader), meters, mute, solo, routing buttons and its own drag-to-reorder
 processing chain. A **profile** (top bar) saves the whole layout together with
 your device settings: apply, update or delete one from the same menu (it never
-turns the mixer on or off).
+turns the mixer on or off). Turn off save-to-device mode before applying a
+profile to a device: profiles never write onboard memory.
 
 | Stage | Controls |
 |---|---|
@@ -253,7 +254,9 @@ field has focus, live while you talk. Nothing leaves your machine.
   It reaches everything hako controls (profiles, mixer, ChatMix, lighting,
   DPI, battery), apps, media keys, timers and commands you define. The wake
   word is checked twice (a keyword spotter, then your speech model) before
-  anything runs.
+  anything runs. Fullscreen detection is not supported. If you previously
+  selected fullscreen pause, clear that preference on the Voice page, then
+  explicitly enable wake listening again.
 
 Voice is off until you turn it on; models download only when you ask.
 `hako voice toggle` (or `start` / `stop` / `cancel`) controls it from desktop

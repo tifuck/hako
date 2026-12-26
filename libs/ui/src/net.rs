@@ -560,13 +560,13 @@ mod tests {
             ("Office", egui::Key::Escape),
             ("  ", egui::Key::Enter),
         ] {
-            h.press_key(egui::Key::Tab);
+            h.key_press(egui::Key::Tab);
             h.run_steps(4);
-            h.press_key_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
             h.run_steps(2);
             h.input_mut().events.push(egui::Event::Text(draft.into()));
             h.run_steps(2);
-            h.press_key(key);
+            h.key_press(key);
             h.run_steps(4);
             let saved = h.ctx.data(|m| m.get_temp::<String>(id));
             if draft == long {

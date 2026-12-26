@@ -99,6 +99,8 @@ struct Jitter {
     /// Frames the latest pull asked for (the receiver's quantum).
     pulled: usize,
     playing: bool,
+    /// Silent frames pulled while waiting for the first buffered audio to play.
+    priming: usize,
     /// Ran dry while playing; a dropout once more audio follows on time
     /// (not when the peer had just stopped sending).
     starved: bool,
@@ -117,10 +119,20 @@ impl Jitter {
             target: target_frames(jitter_ms),
             pulled: 0,
             playing: false,
+            priming: 0,
             starved: false,
             starved_for: 0,
             dropouts: 0,
         }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.end = None;
+        self.playing = false;
+        self.priming = 0;
+        self.starved = false;
+        self.starved_for = 0;
     }
 
     /// A smaller target drops the excess now; a larger one refills first.
@@ -142,11 +154,7 @@ impl Jitter {
         let frames = samples.as_chunks::<2>().0;
         // A position from the network that would wrap: start over.
         let Some(new_end) = pos.checked_add(frames.len() as u64) else {
-            self.len = 0;
-            self.end = None;
-            self.playing = false;
-            self.starved = false;
-            self.starved_for = 0;
+            self.clear();
             return;
         };
         match self.end {
@@ -164,12 +172,7 @@ impl Jitter {
                     self.put([0; 2]);
                 }
             }
-            _ => {
-                self.len = 0;
-                self.playing = false;
-                self.starved = false;
-                self.starved_for = 0;
-            }
+            _ => self.clear(),
         }
         for frame in frames {
             self.put(*frame);
@@ -187,12 +190,19 @@ impl Jitter {
         self.target.max(self.pulled)
     }
 
-    /// Fill `out` (S16LE stereo); silence until `goal()` + `out` is buffered.
+    /// Fill `out` (S16LE stereo). The sender skips silence, so wait at most
+    /// one priming buffer for a short sound, then pad the pull with silence.
     fn pull(&mut self, out: &mut [u8]) {
         let frames = out.as_chunks_mut::<STRIDE>().0;
         self.pulled = frames.len();
-        if !self.playing && self.len >= self.goal() + frames.len() {
-            self.playing = true;
+        if !self.playing && self.len > 0 {
+            let prime = self.goal() + frames.len();
+            if self.len >= prime || self.priming >= prime {
+                self.playing = true;
+                self.priming = 0;
+            } else {
+                self.priming += frames.len();
+            }
         }
         for frame in frames {
             let [left, right] = if self.playing && self.len > 0 {
@@ -348,6 +358,20 @@ impl State {
         self.fill.store(jitter.len as u32, Ordering::Relaxed);
         self.goal.store(jitter.goal() as u32, Ordering::Relaxed);
         self.dropouts.store(jitter.dropouts, Ordering::Relaxed);
+    }
+
+    /// UDP keeps arriving while PipeWire is down. Before rebuilding the
+    /// streams, discard that backlog and the old graph's clock correction.
+    fn reset_receive(&self, drift: &mut Drift) {
+        let mut jitter = self.jitter.lock().unwrap_or_else(PoisonError::into_inner);
+        jitter.clear();
+        jitter.pulled = 0;
+        self.publish(&jitter);
+        self.fill_min.store(u32::MAX, Ordering::Relaxed);
+        self.starved.store(false, Ordering::Relaxed);
+        self.buffered.store(0, Ordering::Relaxed);
+        self.ratio.store(1f64.to_bits(), Ordering::Relaxed);
+        *drift = Drift::default();
     }
 
     fn stamp(&self, at: &AtomicU64, now: Instant) {
@@ -712,7 +736,8 @@ fn run(
 /// Bring the connection and streams in line with the open ports.
 fn tick(engine: &EngineRc, context: &pw::context::ContextRc) {
     let mut e = engine.borrow_mut();
-    if e.conn.as_ref().is_some_and(|c| c.dead.get()) {
+    let disconnected = e.conn.as_ref().is_some_and(|c| c.dead.get());
+    if disconnected {
         debug!("net audio: PipeWire connection lost; reconnecting");
         for port in e.ports.values_mut() {
             port.live = None;
@@ -739,11 +764,22 @@ fn tick(engine: &EngineRc, context: &pw::context::ContextRc) {
         return;
     };
     for port in ports.values_mut() {
-        if port.live.as_ref().is_some_and(|l| l.failed.get()) {
+        let failed = port.live.as_ref().is_some_and(|l| l.failed.get());
+        if failed {
             port.live = None;
         }
         if port.live.is_none() {
             let state = &port.spec.state;
+            if disconnected
+                || failed
+                || state
+                    .problem
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some()
+            {
+                state.reset_receive(&mut port.drift);
+            }
             match open_port(&conn.core, &port.spec) {
                 Ok(live) => {
                     port.live = Some(live);
@@ -1011,6 +1047,21 @@ mod tests {
     }
 
     #[test]
+    fn isolated_packets_play_once_after_a_bounded_wait() {
+        let mut j = Jitter::new(12);
+        for pos in [0, NET_RATE as u64] {
+            j.push(pos, &block(5 * MS, 1));
+            for _ in 0..3 {
+                assert_eq!(pull(&mut j, 6 * MS), vec![0; 6 * MS]);
+            }
+            let out = pull(&mut j, 6 * MS);
+            assert_eq!(out[..5 * MS], vec![1; 5 * MS]);
+            assert_eq!(out[5 * MS..], vec![0; MS]);
+            assert_eq!(pull(&mut j, 6 * MS), vec![0; 6 * MS]);
+        }
+    }
+
+    #[test]
     fn running_dry_while_audio_arrives_is_a_dropout() {
         let mut j = Jitter::new(2);
         j.push(0, &block(4 * MS, 1));
@@ -1168,6 +1219,40 @@ mod tests {
             s.capture(&bytes);
             assert_eq!(s.recent(&s.sent), took, "sending");
         }
+    }
+
+    #[test]
+    fn recovery_discards_queued_audio_and_drift_but_keeps_target_and_position() {
+        let s = State::new(10, Box::new(|_, _| true));
+        let mut drift = Drift::default();
+        let mut out = [0; 5 * MS * STRIDE];
+        s.capture(&out);
+        s.jitter.lock().unwrap().push(0, &block(40 * MS, 1));
+        s.play(&mut out);
+        s.correct_drift(&mut drift);
+        assert_ne!(drift.integral, 0.0);
+        s.play(&mut out);
+        s.jitter
+            .lock()
+            .unwrap()
+            .push(40 * MS as u64, &block(5 * MS, 2));
+
+        s.reset_receive(&mut drift);
+        s.correct_drift(&mut drift);
+        assert_eq!(drift.integral, 0.0);
+        assert_eq!(s.ratio.load(Ordering::Relaxed), 1f64.to_bits());
+        assert_eq!(s.buffered.load(Ordering::Relaxed), 0);
+        assert_eq!(s.sender.lock().unwrap().pos, 5 * MS as u64);
+        assert_eq!(s.jitter.lock().unwrap().target, 10 * MS);
+        s.play(&mut out);
+        assert!(out.iter().all(|&b| b == 0));
+        s.jitter.lock().unwrap().push(100_000, &block(15 * MS, 3));
+        s.play(&mut out);
+        assert!(out
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|b| *b == 3i16.to_le_bytes()));
     }
 
     #[test]

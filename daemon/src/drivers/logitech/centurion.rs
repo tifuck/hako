@@ -48,7 +48,7 @@ use hako_core::config::{get_setting, merge_setting, ConfigPaths};
 use hako_core::device::{BatteryState, DeviceId, DeviceKind, DeviceSnapshot};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::info;
 
 const FRAME: usize = 64;
 const SWID: u8 = 0x01;
@@ -362,7 +362,9 @@ impl CenturionHeadset {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                bail!("Centurion timeout");
+                return Err(
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "Centurion timeout").into(),
+                );
             }
             let n = match dev.read_timeout(&mut buf, left) {
                 Ok(n) => n,
@@ -484,20 +486,23 @@ impl CenturionHeadset {
 
     /// Put back what the user chose (the headset may have been power-cycled).
     fn restore(&mut self) {
-        for key in [
-            SettingKey::MicSideTone,
-            SettingKey::PmShutdown,
-            SettingKey::VoicePrompts,
-            SettingKey::MicLedBrightness,
-        ] {
-            if let Some(v) = get_setting(&self.chosen, key).cloned() {
-                if self.controls().iter().any(|c| c.key == key) {
-                    if let Err(e) = self.write(key, &v) {
-                        warn!("{}: restore {}: {e}", self.name, key.as_str());
+        self.last_error = super::restore_headset(
+            self.name,
+            &[
+                SettingKey::MicSideTone,
+                SettingKey::PmShutdown,
+                SettingKey::VoicePrompts,
+                SettingKey::MicLedBrightness,
+            ],
+            |key| {
+                if let Some(v) = get_setting(&self.chosen, key).cloned() {
+                    if self.controls().iter().any(|c| c.key == key) {
+                        self.write(key, &v)?;
                     }
                 }
-            }
-        }
+                Ok(())
+            },
+        );
     }
 
     fn sync(&mut self) {

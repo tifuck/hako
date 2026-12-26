@@ -23,7 +23,8 @@
 //! property is left alone.
 //!
 //! Multi-device Slipstream receivers are `multi`: a rescan only probes
-//! pairing slots that have no open adapter yet.
+//! pairing slots that have no open adapter yet. Occupied slots recheck
+//! their own PID before writes and on every poll to avoid crossed replies.
 //!
 //! Protocol sources (reimplemented, no code copied; all GPL projects are
 //! cited for byte layouts only):
@@ -72,6 +73,9 @@ const MAX_FAILURES: u32 = 3;
 
 /// One protocol family's device I/O. Defaults cover what a family lacks.
 trait Backend: Send {
+    fn check_pairing(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// Take (true) or hand back (false) control from the onboard firmware.
     fn software(&mut self, _on: bool) -> Result<()> {
         Ok(())
@@ -198,7 +202,7 @@ fn open(pid: u16, ctx: &DriverCtx) -> Opened {
                 wireless,
                 models::combined_dpi(pid),
             );
-            b.probe()?;
+            b.probe(None)?;
             (info, Box::new(b))
         }
         Family::Void | Family::VoidWired => {
@@ -276,9 +280,7 @@ fn open_receiver(pid: u16, spec: &'static Spec, ctx: &DriverCtx) -> Opened {
     let mut out: Vec<Box<dyn DeviceAdapter>> = Vec::new();
     for (addr, child_pid) in paired {
         // Paired devices report their own (wired) PID.
-        let child = models::spec(child_pid)
-            .filter(|s| matches!(s.family, Family::Bragi { .. }))
-            .or(matches!(spec.family, Family::Bragi { .. }).then_some(spec));
+        let child = models::spec(child_pid).filter(|s| matches!(s.family, Family::Bragi { .. }));
         let (name, kind, family, settings_pid) = match child {
             Some(s) => (s.name.to_string(), s.kind, s.family, s.pids[0]),
             None => (
@@ -302,7 +304,7 @@ fn open_receiver(pid: u16, spec: &'static Spec, ctx: &DriverCtx) -> Opened {
             true,
             models::combined_dpi(settings_pid),
         );
-        if let Err(e) = b.probe() {
+        if let Err(e) = b.probe(Some(child_pid)) {
             warn!("{name} behind {pid:04x}: {e}");
             continue;
         }
@@ -436,6 +438,7 @@ impl Peripheral {
         let offered = p.controls();
         crate::drivers::sanitize_saved(&mut p.settings, &offered);
         // Lighting is volatile: re-apply the saved state on every connect.
+        p.check_pairing()?;
         if let Err(e) = p.apply(true) {
             warn!("{}: {e}", p.name);
             p.last_error = Some(e.to_string());
@@ -588,6 +591,16 @@ impl Peripheral {
         Ok(())
     }
 
+    fn check_pairing(&mut self) -> Result<()> {
+        if !self.connected {
+            anyhow::bail!("device disconnected");
+        }
+        self.backend.check_pairing().inspect_err(|e| {
+            self.connected = false;
+            self.last_error = Some(format!("receiver pairing: {e:#}"));
+        })
+    }
+
     fn poll_battery(&mut self) {
         self.last_battery = Some(Instant::now());
         match self.backend.battery() {
@@ -595,6 +608,12 @@ impl Peripheral {
                 // No battery means nothing was exchanged: proves nothing.
                 if b.is_some() {
                     self.failures = 0;
+                }
+                // A headset that was off at open had no target for stored reads.
+                if self.batteries.first().is_some_and(|old| !old.present)
+                    && b.as_ref().is_some_and(|now| now.present)
+                {
+                    self.read_onboard();
                 }
                 self.batteries = b.into_iter().collect();
                 if let Some(up) = self.backend.mic_up() {
@@ -785,6 +804,7 @@ impl Peripheral {
 
     /// Put `value` for `key` on the device (`self.settings` already holds it).
     fn write(&mut self, key: SettingKey, value: &SettingValue) -> Result<()> {
+        self.check_pairing()?;
         match key {
             SettingKey::ReportRate => {
                 let hz = value.as_int().unwrap_or(0) as u32;
@@ -871,7 +891,7 @@ impl DeviceAdapter for Peripheral {
             // changed itself (`bragi::store_in_software`).
             self.settings = before;
             let onboard = self.controls().iter().any(|c| c.key == key && c.persistent);
-            if let Some(old) = old.filter(|_| !onboard) {
+            if let Some(old) = old.filter(|_| !onboard && self.connected) {
                 if let Err(re) = self.write(key, &old) {
                     e = anyhow!(
                         "{e:#}; restoring the previous value also failed ({re:#}), the device may hold part of the change"
@@ -894,24 +914,29 @@ impl DeviceAdapter for Peripheral {
         if !self.connected {
             return Ok(());
         }
-        if self.caps.lighting && !self.onboard() && self.last_keepalive.elapsed() >= KEEPALIVE {
+        let ping =
+            self.caps.lighting && !self.onboard() && self.last_keepalive.elapsed() >= KEEPALIVE;
+        let poll = self
+            .last_battery
+            .is_none_or(|t| t.elapsed() >= BATTERY_POLL);
+        if ping || poll {
+            self.check_pairing()?;
+        }
+        if ping {
             self.last_keepalive = Instant::now();
             match self.backend.keepalive() {
                 Ok(()) => self.failures = 0,
                 Err(e) => self.failed(e),
             }
         }
-        if self
-            .last_battery
-            .is_none_or(|t| t.elapsed() >= BATTERY_POLL)
-        {
+        if poll {
             self.poll_battery();
         }
         Ok(())
     }
 
     fn shutdown(&mut self) {
-        if self.connected && self.caps.lighting {
+        if self.connected && self.caps.lighting && self.check_pairing().is_ok() {
             if let Err(e) = self.backend.software(false) {
                 warn!("{}: restore hardware mode: {e}", self.name);
             }
@@ -1274,6 +1299,34 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_receiver_slot_retires_before_writes_or_polls() {
+        struct Replaced;
+        impl Backend for Replaced {
+            fn check_pairing(&mut self) -> Result<()> {
+                anyhow::bail!("different PID")
+            }
+            fn software(&mut self, _: bool) -> Result<()> {
+                panic!("wrote to replacement")
+            }
+            fn dpi(&mut self, _: u16) -> Result<()> {
+                panic!("wrote to replacement")
+            }
+        }
+        for poll in [true, false] {
+            let mut p = mouse(Arc::default(), "replaced");
+            p.backend = Box::new(Replaced);
+            if poll {
+                p.last_battery = None;
+                assert!(p.tick().is_err());
+            } else {
+                assert!(p.set(SettingKey::Dpi, SettingValue::Int(800)).is_err());
+            }
+            assert!(!p.snapshot().connected);
+            p.shutdown();
+        }
+    }
+
+    #[test]
     fn receiver_rescan_skips_open_slots() {
         let open = [DeviceId {
             vendor_id: VID,
@@ -1406,6 +1459,33 @@ mod tests {
             .unwrap();
         assert_eq!(*log.lock().unwrap(), ["store 0x02 1000"]);
         let _ = std::fs::remove_dir_all(&p.paths.root);
+    }
+
+    #[test]
+    fn headset_waking_after_open_reads_onboard_without_writing() {
+        struct Awake;
+        impl Backend for Awake {
+            fn battery(&mut self) -> Result<Option<BatteryState>> {
+                Ok(Some(bragi::battery(600, None, "Headset")))
+            }
+            fn stored(&mut self, prop: u8) -> Option<u32> {
+                match prop {
+                    bragi::PROP_SLEEP_ENABLED => Some(1),
+                    bragi::PROP_SLEEP_TIMEOUT => Some(600_000),
+                    _ => None,
+                }
+            }
+            fn store(&mut self, _: &[(u8, u32)]) -> Result<()> {
+                panic!("wrote on wake")
+            }
+        }
+        let caps = Caps::opened(models::spec(0x2a08).unwrap().family, 0x2a08, false);
+        let mut p = peripheral(Arc::default(), caps, "wake");
+        p.batteries = vec![bragi::battery(600, None, "Headset")];
+        p.batteries[0].present = false;
+        p.backend = Box::new(Awake);
+        p.poll_battery();
+        assert_eq!(int(&p.settings, SettingKey::PmShutdown), Some(10));
     }
 
     #[test]

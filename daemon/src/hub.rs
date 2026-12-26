@@ -81,6 +81,8 @@ pub struct DaemonHub {
     events: EventTx,
     started: Instant,
     last_profile_applied: Mutex<bool>,
+    /// Keep live side effects in the same order as SetConfig saves.
+    config_apply: std::sync::Mutex<()>,
     /// One profile apply or save at a time (the startup apply included), so
     /// their values and `last_profile` never interleave.
     profiles: Mutex<()>,
@@ -162,6 +164,7 @@ impl DaemonHub {
             events,
             started: Instant::now(),
             last_profile_applied: Mutex::new(false),
+            config_apply: Default::default(),
             profiles: Mutex::new(()),
             profile_work: std::sync::Mutex::new(None),
             remap,
@@ -269,6 +272,9 @@ impl DaemonHub {
             });
             gone
         };
+        for h in gone.iter().filter(|h| h.model.multi) {
+            self.remap.detach(&h.snapshot().id);
+        }
         stop_all(&gone).await;
         for h in gone {
             let id = h.snapshot().id;
@@ -405,7 +411,16 @@ impl DaemonHub {
     /// and keyboards, and to a device that reports being one only now (a
     /// receiver's device asleep when it opened says `Other` until it wakes).
     fn adopt(&self, handles: Vec<DeviceHandle>) {
-        let late = self.handles().into_iter().filter(|h| {
+        // A paired device can disappear while its receiver keeps reporting
+        // input. Release its slot before attaching a replacement.
+        let existing = self.handles();
+        for h in existing.iter().filter(|h| h.model.multi) {
+            let snap = h.snapshot();
+            if !snap.connected {
+                self.remap.detach(&snap.id);
+            }
+        }
+        let late = existing.into_iter().filter(|h| {
             let snap = h.snapshot();
             matches!(snap.kind, DeviceKind::Mouse | DeviceKind::Keyboard)
                 && self.remap.snapshot(&snap.id).is_err()
@@ -538,6 +553,7 @@ impl DaemonHub {
     /// partial changes at once keep each other's fields. The legacy line-in
     /// fields are stored as given (older UIs send them).
     fn set_config(&self, params: serde_json::Value) -> Result<AppSettings> {
+        let _apply = lock(&self.config_apply);
         // Check before saving, even for an older UI or a stale page. Never
         // wait on GNOME under the shared config lock.
         if params.pointer("/topbar/enabled").and_then(|v| v.as_bool()) == Some(true) {
@@ -1099,24 +1115,24 @@ impl DaemonHub {
 
     /// [`Self::mark_profile_modified`]'s write, `profiles` held.
     async fn record_modified(&self) {
-        let unmarked = load_app_config(&self.paths)
-            .is_ok_and(|cfg| cfg.last_profile.is_some() && !cfg.last_profile_modified);
-        if !unmarked {
-            return;
-        }
         let paths = self.paths.clone();
         let marked = blocking(move || {
+            let cfg = load_app_config(&paths)?;
+            if cfg.last_profile.is_none() || cfg.last_profile_modified {
+                return Ok(());
+            }
             update_app_config(&paths, |cfg| {
                 cfg.last_profile_modified = cfg.last_profile.is_some();
                 Ok(())
-            })
+            })?;
+            Ok(())
         })
         .await;
         if let Err(e) = marked {
             warn!("the profile could not be marked modified: {e:#}");
             self.push_error(format!(
                 "The last profile could not be marked modified, so the next start applies \
-                 it over this change: {e:#}"
+                 it over this change if still selected: {e:#}"
             ));
         }
     }
@@ -1195,6 +1211,13 @@ impl DaemonHub {
                 info!("{}: not connected, profile skipped", m.name);
                 continue;
             }
+            if saving {
+                failures.push(format!(
+                    "{}: leave save-to-device mode before applying a profile",
+                    m.name
+                ));
+                continue;
+            }
             let controls = snap.controls;
             for (k, v) in settings_from_profile_device(dev_map) {
                 let key = match SettingKey::parse(&k) {
@@ -1205,7 +1228,10 @@ impl DaemonHub {
                         continue;
                     }
                 };
-                match h.set(key, profile_value(key, v, &controls)).await {
+                match h
+                    .set_from_profile(key, profile_value(key, v, &controls))
+                    .await
+                {
                     Ok(_) => landed = true,
                     // Refused before it reached the device: only this key.
                     Err(error) if Refused::code(&error) == "invalid_value" => {
@@ -1319,15 +1345,19 @@ impl DaemonHub {
             }
             Err(e) => return Err(e.context("the saved profile could not be read, so it is kept")),
         };
-        let handles = self.handles();
+        // Decide which sections to replace and what replaces them from the
+        // same snapshot, even if a device disconnects during this save.
+        let snapshots: Vec<_> = self
+            .handles()
+            .iter()
+            .map(|h| (h.model, h.snapshot()))
+            .collect();
         let (mut devices, old_mixer) = match old {
             Some(old) => {
                 // A connected device owns every stem of its model, unless it
                 // is another device on the model's receiver (as applied).
                 let live = |stem: &String| {
-                    handles.iter().any(|h| {
-                        let snap = h.snapshot();
-                        let m = h.model;
+                    snapshots.iter().any(|(m, snap)| {
                         snap.connected
                             && (*stem == snap.id.config_stem()
                                 || m.claims(&snap.id)
@@ -1342,8 +1372,7 @@ impl DaemonHub {
             }
             None => Default::default(),
         };
-        for h in &handles {
-            let snap = h.snapshot();
+        for (_, snap) in snapshots {
             // Only what ApplyProfile can write back (no read-only or stale keys).
             let m: std::collections::BTreeMap<_, _> = snap
                 .settings
@@ -1900,6 +1929,7 @@ pub(crate) mod tests {
             events,
             started: Instant::now(),
             last_profile_applied: Mutex::new(false),
+            config_apply: Default::default(),
             profiles: Mutex::new(()),
             profile_work: Default::default(),
             retry: Default::default(),
@@ -2411,6 +2441,26 @@ pub(crate) mod tests {
         assert_eq!(
             load_app_config(&paths).unwrap().last_profile.as_deref(),
             Some("p")
+        );
+        close(hub);
+    }
+
+    #[tokio::test]
+    async fn failure_to_read_the_profile_marker_is_reported() {
+        let hub = hub("marker-read");
+        let mut events = hub.subscribe();
+        std::fs::write(&hub.paths.config_toml, "broken = [").unwrap();
+        hub.record_modified().await;
+        let AdapterEvent::Error { message, .. } = events.try_recv().unwrap() else {
+            panic!("missing marker error");
+        };
+        assert!(
+            message.contains("could not be marked modified"),
+            "{message}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&hub.paths.config_toml).unwrap(),
+            "broken = ["
         );
         close(hub);
     }

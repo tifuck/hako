@@ -20,16 +20,9 @@ provider_failure() {
     local status="$2"
     local reason="$3"
 
-    jq -cn \
-        --arg status "$status" \
-        --arg reason "$reason" \
-        --arg percent_key "$(percent_key "$provider")" \
-        '{
-            status: $status,
-            reason: $reason,
-            available: false,
-            ($percent_key): null
-        }'
+    # All three fields are fixed internal strings, even when Python is missing.
+    printf '{"status":"%s","reason":"%s","available":false,"%s":null}' \
+        "$status" "$reason" "$(percent_key "$provider")"
 }
 
 fetch_provider() {
@@ -47,24 +40,19 @@ fetch_provider() {
         provider_failure "$provider" error helper_failed
         return
     fi
-    if ! jq -e --arg percent_key "$(percent_key "$provider")" '
-        select(type == "object") |
-        select(.status == "ok" or .status == "unavailable" or
-            .status == "error") |
-        select(.available | type == "boolean") |
-        if .status == "ok" then
-            select(.available == true) |
-            select(.[$percent_key] | type == "number" and . == . and
-                . >= 0 and . <= 100)
-        else
-            select(.available == false) |
-            select(
-                (.reason | type) == "string" and
-                (.reason | length) > 0 and
-                (.reason | length) <= 64
-            )
-        end
-    ' <<<"$parsed" >/dev/null 2>&1; then
+    if ! "$PYTHON_BIN" -c '
+import json, sys
+p = json.load(sys.stdin)
+json.dumps(p, allow_nan=False)
+if p["status"] == "ok" and p["available"] is True:
+    value = p[sys.argv[1]]
+    if type(value) in (int, float) and 0 <= value <= 100:
+        sys.exit(0)
+elif p["status"] in ("unavailable", "error") and p["available"] is False:
+    if isinstance(p["reason"], str) and 0 < len(p["reason"]) <= 64:
+        sys.exit(0)
+sys.exit(1)
+' "$(percent_key "$provider")" <<<"$parsed" 2>/dev/null; then
         provider_failure "$provider" error invalid_response
         return
     fi
@@ -116,24 +104,28 @@ if [[ ${#ONLY_PROVIDERS[@]} -eq 0 ]]; then
     ONLY_PROVIDERS=("${ALL_PROVIDERS[@]}")
 fi
 
-all_failed() {
-    local reason="$1"
-    local jq_args=()
-    local jq_fields=()
+emit_batch() {
+    local reason="${1:-}" provider payload sep=''
+    printf '{'
     for provider in "${ONLY_PROVIDERS[@]}"; do
-        jq_args+=(--argjson "$provider" "$(provider_failure "$provider" error "$reason")")
-        jq_fields+=("$provider: \$$provider")
+        if [[ -n "$reason" ]]; then
+            payload=$(provider_failure "$provider" error "$reason")
+        else
+            payload=$(<"$tmp_dir/$provider.json")
+        fi
+        printf '%s"%s":%s' "$sep" "$provider" "$payload"
+        sep=,
     done
-    jq -cn "${jq_args[@]}" "{$(IFS=,; echo "${jq_fields[*]}")}"
+    printf '}\n'
 }
 
 if [[ ! -x "$TIMEOUT_BIN" ]]; then
-    all_failed helper_missing
+    emit_batch helper_missing
     exit
 fi
 
 tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/gnome-ai-usage.XXXXXX")" || {
-    all_failed internal_error
+    emit_batch internal_error
     exit
 }
 trap 'rm -rf -- "$tmp_dir"' EXIT
@@ -148,11 +140,4 @@ for provider in "${!provider_pids[@]}"; do
     wait "${provider_pids[$provider]}" || true
 done
 
-jq_args=()
-jq_fields=()
-for provider in "${ONLY_PROVIDERS[@]}"; do
-    jq_args+=(--argjson "$provider" "$(<"$tmp_dir/$provider.json")")
-    jq_fields+=("$provider: \$$provider")
-done
-
-jq -cn "${jq_args[@]}" "{$(IFS=,; echo "${jq_fields[*]}")}"
+emit_batch

@@ -751,7 +751,7 @@ mod tests {
         assert!(h
             .query_by_role_and_label(egui::accesskit::Role::Button, "Cancel")
             .is_none());
-        h.press_key(egui::Key::Escape);
+        h.key_press(egui::Key::Escape);
         h.run_steps(3);
         assert!(matches!(
             h.state().as_slice(),

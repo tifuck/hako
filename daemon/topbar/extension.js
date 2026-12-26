@@ -7,7 +7,8 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 // new code; GNOME Shell would otherwise reuse its ES-module cache.
 export default class HakoTopbarExtension extends Extension {
     async enable() {
-        this._disabled = false;
+        const token = Symbol();
+        this._pending = token;
         const stamp = ['services.js', 'island.js'].map(name => {
             const info = this.dir.get_child(name).query_info(
                 'time::modified,time::modified-usec', Gio.FileQueryInfoFlags.NONE, null);
@@ -15,15 +16,15 @@ export default class HakoTopbarExtension extends Extension {
         }).join('-');
         const load = name => import(`${this.dir.get_child(name).get_uri()}?v=${stamp}`);
         const [services, island] = await Promise.all([load('services.js'), load('island.js')]);
-        // disable() may have run while the imports were pending.
-        if (this._disabled)
+        // A disable and even another enable can race the imports.
+        if (this._pending !== token)
             return;
         this._island = new island.Island({services});
         this._island.enable();
     }
 
     disable() {
-        this._disabled = true;
+        this._pending = null;
         this._island?.disable();
         this._island = null;
     }

@@ -13,7 +13,7 @@ if [ -x "$ROOT/bin/hakod" ] && [ -x "$ROOT/bin/hako" ]; then
 else
   source "$HOME/.cargo/env" 2>/dev/null || true
   cargo build --release --manifest-path "$ROOT/Cargo.toml"
-  BIN="$ROOT/target/release"
+  BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release"
   FX="$BIN/libhako_fx.so"
   STT="$BIN/hako-stt"
 fi

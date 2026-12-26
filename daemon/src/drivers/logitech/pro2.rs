@@ -19,7 +19,7 @@
 //!   blocked placeholder (no extra request on the wire). Research:
 //!   `docs/onboard-writes/logitech.md`.
 
-use super::device::PROBE_MISSES;
+use super::device::{Link, PROBE_MISSES};
 use super::hidpp::{
     self, answered, ext_rr_supported, mouse_effect_payload, rr_supported, MouseEffectKind,
     EXT_RR_HZ, FEAT_ADJ_DPI, FEAT_EXT_DPI, FEAT_EXT_RR, FEAT_FEATURE_SET, FEAT_ONBOARD,
@@ -114,6 +114,10 @@ pub struct LogitechMouseAdapter {
     id: DeviceId,
     dev: Option<HidrawDevice>,
     device_index: u8,
+    /// The receiver may outlive the kernel child this adapter opened.
+    sys: std::path::PathBuf,
+    /// Pairing-register report format on the receiver, None on a kernel child.
+    receiver_short: Option<bool>,
     settings: SettingsMap,
     batteries: Vec<BatteryState>,
     last_error: Option<String>,
@@ -159,7 +163,11 @@ struct FeatureMap {
 
 impl LogitechMouseAdapter {
     pub fn try_open(paths: ConfigPaths) -> Result<Self> {
-        let (info, dev, found) = open_hidpp_path()?;
+        let (info, mut dev, link) = open_hidpp_path()?;
+        let (found, receiver_short) = match link {
+            Link::Direct => (discover_index(&mut dev).ok(), None),
+            Link::Slot { slot, short, .. } => (Some(slot), Some(short)),
+        };
         // Unanswered (mouse asleep): 1 until a ping finds the real index.
         let device_index = found.unwrap_or(1);
         let id = DeviceId {
@@ -178,6 +186,8 @@ impl LogitechMouseAdapter {
             id,
             dev: Some(dev),
             device_index,
+            sys: info.sys,
+            receiver_short,
             settings,
             batteries: vec![BatteryState {
                 label: "Mouse".into(),
@@ -203,7 +213,6 @@ impl LogitechMouseAdapter {
             sync_error: None,
             probe_misses: None,
         };
-        migrate_mouse_effect(&mut a.settings);
         a.online = read_sysfs_battery().map(|b| b.online).unwrap_or(true);
         a.update_battery();
         if a.online {
@@ -520,6 +529,7 @@ impl LogitechMouseAdapter {
     }
 
     fn set_dpi(&mut self, dpi: u16) -> Result<()> {
+        self.check_pairing()?;
         let idx = self.feat.dpi.context("no DPI feature")?;
         // Host mode so the host DPI sticks.
         self.ensure_host_mode()?;
@@ -539,6 +549,7 @@ impl LogitechMouseAdapter {
     }
 
     fn set_report_rate(&mut self, hz: u32) -> Result<()> {
+        self.check_pairing()?;
         let idx = self.feat.report_rate.context("no report-rate feature")?;
         self.ensure_host_mode()?;
         if self.feat.rr_is_ext {
@@ -600,6 +611,7 @@ impl LogitechMouseAdapter {
     }
 
     fn apply_lighting(&mut self) -> Result<()> {
+        self.check_pairing()?;
         let idx = self.feat.rgb.context("no RGB feature")?;
         let effect = MouseEffectKind::from_str(
             get_setting(&self.settings, SettingKey::Effect)
@@ -661,14 +673,31 @@ impl LogitechMouseAdapter {
         up
     }
 
+    fn check_pairing(&mut self) -> Result<()> {
+        if !self.sys.exists() {
+            self.dev = None;
+            bail!("PRO 2 HID node removed");
+        }
+        if let Some(short) = self.receiver_short {
+            hidpp::check_pairing(
+                &mut self.dev,
+                self.device_index,
+                false,
+                short,
+                MOUSE_PID,
+                &mut |_| {},
+            )?;
+        }
+        Ok(())
+    }
+
     fn persist(&self) -> Result<()> {
         hako_core::config::save_device_settings(&self.paths, RX_VID, RX_PID, &self.settings)
     }
 }
 
-/// The node to talk to and the PRO 2's device index on it; `None` when the
-/// mouse did not answer (asleep): it is looked up again on link-up.
-fn open_hidpp_path() -> Result<(HidDeviceInfo, HidrawDevice, Option<u8>)> {
+/// Only the kernel child identifies the mouse without a pairing register.
+fn open_hidpp_path() -> Result<(HidDeviceInfo, HidrawDevice, Link)> {
     let list = enumerate_hidraw()?;
 
     // 1) Direct PRO 2 device node (kernel logitech-hidpp-device)
@@ -676,9 +705,8 @@ fn open_hidpp_path() -> Result<(HidDeviceInfo, HidrawDevice, Option<u8>)> {
         .iter()
         .filter(|d| d.vendor_id == RX_VID && d.product_id == MOUSE_PID)
     {
-        if let Ok(mut dev) = HidrawDevice::open(&info.path) {
-            let idx = discover_index(&mut dev).ok();
-            return Ok((info.clone(), dev, idx));
+        if let Ok(dev) = HidrawDevice::open(&info.path) {
+            return Ok((info.clone(), dev, Link::Direct));
         }
     }
 
@@ -688,18 +716,30 @@ fn open_hidpp_path() -> Result<(HidDeviceInfo, HidrawDevice, Option<u8>)> {
     for (info, short) in &super::hidpp_nodes(RX_PID)? {
         match HidrawDevice::open(&info.path) {
             Ok(mut dev) => {
-                // The pairing registers name the PRO 2's slot (asleep or
-                // not); a receiver that does not answer them is pinged.
-                let found = match pairing_slot(&mut dev, *short) {
-                    Some(Some(slot)) => Ok(slot),
-                    // The receiver answered for every slot: no node will differ.
-                    Some(None) => bail!("no PRO 2 paired to the receiver"),
-                    None => discover_index(&mut dev),
-                };
-                match found {
-                    Ok(idx) => return Ok((info.clone(), dev, Some(idx))),
-                    Err(e) => last_err = Some(format!("{}: {e}", info.path.display())),
+                let found = pairing_slot(|sub| {
+                    hidpp::read_long_register(
+                        &mut dev,
+                        hidpp::REG_RECEIVER_INFO,
+                        sub,
+                        *short,
+                        &mut |_| {},
+                    )
+                });
+                if let Some(slot) = found {
+                    return Ok((
+                        info.clone(),
+                        dev,
+                        Link::Slot {
+                            slot,
+                            bolt: false,
+                            short: *short,
+                        },
+                    ));
                 }
+                last_err = Some(format!(
+                    "{}: no verified PRO 2 pairing",
+                    info.path.display()
+                ));
             }
             Err(e) => last_err = Some(e.to_string()),
         }
@@ -744,27 +784,14 @@ fn ext_rr_index(rr_hz: &[u32], hz: u32) -> Option<u8> {
         .map(|i| i as u8)
 }
 
-/// The receiver slot paired with the PRO 2 (`Some(None)`: none is), or
-/// `None` when the node answers no pairing-register read.
-fn pairing_slot(dev: &mut HidrawDevice, short: bool) -> Option<Option<u8>> {
-    let mut answered = false;
-    for slot in 1..=6u8 {
-        let sub = hidpp::pairing_sub(false, slot);
-        match hidpp::read_long_register(dev, hidpp::REG_RECEIVER_INFO, sub, short, &mut |_| {}) {
-            Ok(r) => {
-                answered = true;
-                if hidpp::parse_pairing(false, &r).map(|(wpid, _)| wpid) == Some(MOUSE_PID) {
-                    return Some(Some(slot));
-                }
-            }
-            // An empty slot is refused.
-            Err(e) if hidpp::refused(&e) => answered = true,
-            // Silence from the start: this node does not read registers.
-            Err(_) if !answered => return None,
-            Err(_) => {}
-        }
-    }
-    answered.then_some(None)
+/// A silent or empty slot never qualifies, even if a ping would answer.
+fn pairing_slot(mut read: impl FnMut(u8) -> Result<[u8; 20]>) -> Option<u8> {
+    (1..=6).find(|&slot| {
+        read(hidpp::pairing_sub(false, slot))
+            .ok()
+            .and_then(|r| hidpp::parse_pairing(false, &r))
+            .is_some_and(|(wpid, _)| wpid == MOUSE_PID)
+    })
 }
 
 /// The index whose ROOT ping comes back echoed (an asleep mouse answers
@@ -876,8 +903,8 @@ fn is_pro2_hid(uevent: &str) -> bool {
 /// Lighting defaults only: DPI and report rate come from the mouse (a
 /// made-up value would show as live while reads fail).
 fn defaults(s: &mut SettingsMap) {
+    migrate_mouse_effect(s);
     for (k, v) in [
-        (SettingKey::Effect, SettingValue::Text("static".into())),
         (SettingKey::Speed, SettingValue::Text("medium".into())),
         (SettingKey::ColorR, SettingValue::Int(0)),
         (SettingKey::ColorG, SettingValue::Int(200)),
@@ -1031,6 +1058,9 @@ impl DeviceAdapter for LogitechMouseAdapter {
     }
 
     fn tick(&mut self) -> Result<()> {
+        if self.dev.is_none() {
+            return Ok(());
+        }
         // sysfs reads are cached kernel state (no device I/O), cheap per tick.
         let online = match read_sysfs_battery() {
             Some(b) => b.online,
@@ -1045,16 +1075,21 @@ impl DeviceAdapter for LogitechMouseAdapter {
         let incomplete = !self.index_known
             || self.probe_incomplete
             || (self.has_rgb && self.rgb_slots.is_empty());
-        if came_up || (online && incomplete && self.last_probe.elapsed() > Duration::from_secs(30))
-        {
+        let init = came_up
+            || (online && incomplete && self.last_probe.elapsed() > Duration::from_secs(30));
+        let sync = online && self.index_known && self.last_sync.elapsed() > Duration::from_secs(8);
+        let battery = self.last_bat.elapsed() > Duration::from_secs(15);
+        if init || sync || battery {
+            self.check_pairing()?;
+        }
+        if init {
             info!("Logitech PRO 2 link up; re-initialising");
             self.init_link();
-        }
-        if self.last_bat.elapsed() > Duration::from_secs(15) {
-            self.update_battery();
-        }
-        if online && self.index_known && self.last_sync.elapsed() > Duration::from_secs(8) {
+        } else if sync {
             self.sync();
+        }
+        if battery {
+            self.update_battery();
         }
         Ok(())
     }
@@ -1087,6 +1122,18 @@ mod effect_tests {
     use hako_core::catalog::{SettingValue, SettingsMap};
 
     #[test]
+    fn receiver_requires_a_verified_pro2_slot() {
+        assert_eq!(pairing_slot(|_| bail!("timeout")), None);
+        let found = pairing_slot(|sub| {
+            let mut reply = [0; 20];
+            let pid = if sub == 0x22 { MOUSE_PID } else { 0x408e };
+            reply[7..9].copy_from_slice(&pid.to_be_bytes());
+            Ok(reply)
+        });
+        assert_eq!(found, Some(3));
+    }
+
+    #[test]
     fn battery_belongs_to_the_pro2_hid_device() {
         assert!(is_pro2_hid(
             "DRIVER=logitech-hidpp-device\nHID_ID=0003:0000046D:000040A8\n"
@@ -1100,7 +1147,7 @@ mod effect_tests {
     fn migrates_rgb_enabled_to_effect() {
         let mut off: SettingsMap = SettingsMap::new();
         off.insert("mouse_rgb_enabled".into(), SettingValue::Bool(false));
-        migrate_mouse_effect(&mut off);
+        defaults(&mut off);
         assert_eq!(off.get("effect"), Some(&SettingValue::Text("off".into())));
         assert!(!off.contains_key("mouse_rgb_enabled"));
 
@@ -1209,6 +1256,8 @@ mod effect_tests {
             },
             dev: Some(HidrawDevice::open(&node).unwrap()),
             device_index: 1,
+            sys: root.clone(),
+            receiver_short: Some(true),
             settings: SettingsMap::new(),
             batteries: Vec::new(),
             last_error: None,
@@ -1242,6 +1291,11 @@ mod effect_tests {
         a.probe_misses = None;
         assert!(a.hidpp_long(0x00, 0x01, &[]).is_err());
         assert_eq!(std::fs::metadata(&node).unwrap().len(), sent + 20);
+        // An old feature map cannot authorize a write after the register goes silent.
+        a.feat.dpi = Some(5);
+        assert!(a.set_dpi(800).is_err());
+        assert!(a.dev.is_none());
+        assert_eq!(std::fs::metadata(&node).unwrap().len(), sent + 20 + 7);
         let _ = std::fs::remove_dir_all(root);
     }
 

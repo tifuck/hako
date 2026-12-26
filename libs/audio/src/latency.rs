@@ -109,7 +109,7 @@ impl LatencyReport {
     /// and no link is async.
     pub fn verdict(&self) -> Result<(), String> {
         let quantum = i64::from(self.quantum());
-        if self.offsets.len() < MIN_BURSTS {
+        if self.offsets.len() < MIN_BURSTS || self.lost > 0 {
             return Err(format!(
                 "only {} of {} bursts came through the chain",
                 self.offsets.len(),
@@ -903,6 +903,12 @@ mod tests {
         assert!(report(vec![0, 0, -1], 0).verdict().is_err());
         assert!(report(vec![0; 3], 1).verdict().is_err());
         assert!(report(vec![0; 2], 0).verdict().is_err());
+        let dropped = LatencyReport {
+            lost: 1,
+            ..report(vec![0; MIN_BURSTS], 0)
+        };
+        assert!(dropped.verdict().is_err());
+        assert!(dropped.to_string().contains("FAIL: only 3 of 4 bursts"));
         let unknown = LatencyReport {
             unreported_links: 1,
             ..report(vec![0; 3], 0)

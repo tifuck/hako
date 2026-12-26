@@ -1,10 +1,11 @@
 #!/bin/sh
 set -e
 
-# Each logged-in user's systemd manager (ignored where unavailable).
+# Don't fail package configuration if a user manager is unavailable.
 for_users() {
-    for user in $(loginctl list-users --no-legend 2>/dev/null | awk '{print $2}'); do
-        systemctl --user -M "$user@" "$@" >/dev/null 2>&1 || true
+    for user in $(loginctl list-users --no-legend | awk '{print $2}'); do
+        systemctl --user -M "$user@" "$@" >/dev/null ||
+            echo "hako: systemctl --user $* failed for $user; check systemctl --user status hakod" >&2
     done
 }
 

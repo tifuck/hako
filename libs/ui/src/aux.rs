@@ -103,7 +103,7 @@ pub fn chain_editor(ui: &mut Ui, chain: &mut AuxEffectChain) -> bool {
                         kind,
                     });
                     commit = true;
-                    ui.close_menu();
+                    ui.close();
                 }
             }
         });

@@ -127,6 +127,7 @@ impl Default for AuxConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DeviceConfigFile {
+    #[serde(deserialize_with = "read_v1")]
     pub version: u32,
     #[serde(default)]
     pub settings: BTreeMap<String, TomlSetting>,
@@ -166,6 +167,7 @@ impl From<&SettingValue> for TomlSetting {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProfileFile {
+    #[serde(deserialize_with = "read_v1")]
     pub version: u32,
     pub name: String,
     #[serde(default)]
@@ -317,6 +319,24 @@ fn temp_owner(name: &str) -> Option<u32> {
     (parts.next()? == "toml" && parts.next().is_some()).then_some(pid)
 }
 
+pub(crate) fn read_v1<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let version = u32::deserialize(d)?;
+    if version > 1 {
+        return Err(serde::de::Error::custom(format!(
+            "file version {version} is newer than this hako (1)"
+        )));
+    }
+    Ok(version)
+}
+
+/// Even a long-lived adapter can encounter a replaced file between open and save.
+fn save_checked<T: Serialize + serde::de::DeserializeOwned>(path: &Path, file: &T) -> Result<()> {
+    if let Some(old) = read_optional(path)? {
+        toml::from_str::<T>(&old).with_context(|| format!("parse {}", path.display()))?;
+    }
+    write_atomic(path, &toml::to_string_pretty(file)?)
+}
+
 pub fn device_config_path(paths: &ConfigPaths, vid: u16, pid: u16) -> PathBuf {
     paths.devices_dir.join(format!("{vid:04x}_{pid:04x}.toml"))
 }
@@ -362,9 +382,8 @@ pub fn save_device_settings(
     for (k, v) in settings {
         file.settings.insert(k.clone(), v.into());
     }
-    let text = toml::to_string_pretty(&file)?;
     let p = device_config_path(paths, vid, pid);
-    write_atomic(&p, &text).with_context(|| format!("save {}", p.display()))
+    save_checked(&p, &file).with_context(|| format!("save {}", p.display()))
 }
 
 pub fn list_profiles(paths: &ConfigPaths) -> Result<Vec<String>> {
@@ -410,9 +429,7 @@ pub fn save_profile(paths: &ConfigPaths, profile: &ProfileFile) -> Result<()> {
     validate_profile_name(&profile.name)?;
     paths.ensure()?;
     let p = paths.profiles_dir.join(format!("{}.toml", profile.name));
-    let text = toml::to_string_pretty(profile)?;
-    write_atomic(&p, &text)?;
-    Ok(())
+    save_checked(&p, profile)
 }
 
 /// Remove a profile; `Ok(false)` when there was none.
@@ -468,9 +485,7 @@ pub fn save_remap_bindings(
         version: 1,
         bindings: bindings.to_vec(),
     };
-    let text = toml::to_string_pretty(&file)?;
-    write_atomic(&remap_config_path(paths, vid, pid), &text)?;
-    Ok(())
+    save_checked(&remap_config_path(paths, vid, pid), &file)
 }
 
 pub fn merge_setting(map: &mut SettingsMap, key: SettingKey, value: SettingValue) {
@@ -639,6 +654,44 @@ mod tests {
         let err = load_remap_bindings(&paths, 1, 2).unwrap_err();
         assert!(format!("{err:#}").contains("0001_0002.toml"), "{err:#}");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn newer_device_profile_and_remap_files_are_never_downgraded() {
+        let root = std::env::temp_dir().join(format!("hako-new-schema-{}", std::process::id()));
+        let paths = ConfigPaths {
+            config_toml: root.join("config.toml"),
+            devices_dir: root.join("devices"),
+            profiles_dir: root.join("profiles"),
+            remaps_dir: root.join("remaps"),
+            root,
+        };
+        paths.ensure().unwrap();
+        let files = [
+            device_config_path(&paths, 1, 2),
+            remap_config_path(&paths, 1, 2),
+            paths.profiles_dir.join("p.toml"),
+        ];
+        let profile = ProfileFile {
+            name: "p".into(),
+            version: 1,
+            ..Default::default()
+        };
+        for original in ["version = 2\nname = 'p'\nfuture = true\n", "version = ["] {
+            for p in &files {
+                fs::write(p, original).unwrap();
+            }
+            assert!(load_device_settings(&paths, 1, 2).is_err());
+            assert!(load_remap_bindings(&paths, 1, 2).is_err());
+            assert!(load_profile(&paths, "p").is_err());
+            assert!(save_device_settings(&paths, 1, 2, &SettingsMap::new()).is_err());
+            assert!(save_remap_bindings(&paths, 1, 2, &[]).is_err());
+            assert!(save_profile(&paths, &profile).is_err());
+            for p in &files {
+                assert_eq!(fs::read_to_string(p).unwrap(), original);
+            }
+        }
+        fs::remove_dir_all(paths.root).unwrap();
     }
 
     #[test]

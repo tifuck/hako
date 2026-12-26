@@ -12,7 +12,7 @@
 //! Block chord grabs its devices and is held back here.
 
 use crate::hotkeys::inputs::{self, node_number, InputNode};
-use crate::hotkeys::matcher::{Node, NodeInfo};
+use crate::hotkeys::matcher::{Node, NodeInfo, Verdict};
 use crate::hotkeys::{HotkeyLink, RemapDevice, VOICE_KEYBOARD_NAME};
 use anyhow::Result;
 use evdev::{
@@ -21,6 +21,7 @@ use evdev::{
 };
 use hako_core::config::{load_remap_bindings, remap_config_path, save_remap_bindings, ConfigPaths};
 use hako_core::device::{DeviceId, DeviceKind};
+use hako_core::hotkey::is_modifier;
 use hako_core::protocol::AdapterEvent;
 use hako_core::remap::{
     clamp_interval, emittable, CaptureRole, DeviceRemaps, EvdevKey, MacroRepeat, MacroStep,
@@ -68,6 +69,9 @@ enum Cmd {
         pids: Vec<u16>,
         bindings: HashMap<u16, RemapBinding>,
     },
+    Detach {
+        idx: usize,
+    },
     SetBindings {
         idx: usize,
         bindings: HashMap<u16, RemapBinding>,
@@ -99,6 +103,7 @@ impl RemapPids {
 }
 
 struct DevState {
+    attached: bool,
     id: DeviceId,
     /// Product name, for error messages.
     name: String,
@@ -151,15 +156,17 @@ struct EngineInner {
 
 impl EngineInner {
     fn find(&self, id: &DeviceId) -> Result<usize> {
-        self.devices
-            .iter()
-            .position(|d| d.id == *id)
-            .or_else(|| {
-                self.devices
-                    .iter()
-                    .position(|d| claims(d.id.vendor_id, d.pids.own(), id))
-            })
+        self.registered(id)
+            .filter(|&i| self.devices[i].attached)
             .ok_or_else(|| anyhow::anyhow!("no remappable device {}", id.key()))
+    }
+
+    fn registered(&self, id: &DeviceId) -> Option<usize> {
+        self.devices.iter().position(|d| d.id == *id).or_else(|| {
+            self.devices
+                .iter()
+                .position(|d| claims(d.id.vendor_id, d.pids.own(), id))
+        })
     }
 }
 
@@ -229,9 +236,11 @@ impl RemapEngine {
     pub fn attach(&self, id: DeviceId, kind: DeviceKind, pids: RemapPids, name: &str) {
         let mut guard = lock(&self.inner);
         let g = &mut *guard;
-        let idx = match g.find(&id).ok() {
+        let idx = match g.registered(&id) {
             Some(i) => {
                 let d = &mut g.devices[i];
+                d.attached = true;
+                d.pids = pids.clone();
                 d.id = id.clone();
                 if d.load_error.is_some() && retry_load(&g.paths, d) {
                     let _ = self.events.send(AdapterEvent::RemapsUpdated(d.snapshot()));
@@ -248,6 +257,7 @@ impl RemapEngine {
                         }
                     };
                 g.devices.push(DevState {
+                    attached: true,
                     id: id.clone(),
                     name: name.into(),
                     bindings,
@@ -281,6 +291,24 @@ impl RemapEngine {
         }
     }
 
+    /// A receiver can keep the same evdev node across a change of pairing.
+    /// Retain the slot and its file, but stop claiming the receiver for it.
+    pub fn detach(&self, id: &DeviceId) {
+        let _edits = lock_edits(&self.edits);
+        let mut g = lock(&self.inner);
+        let Some(idx) = g.devices.iter().position(|d| d.attached && &d.id == id) else {
+            return;
+        };
+        let d = &mut g.devices[idx];
+        d.attached = false;
+        d.capturing = None;
+        d.capture_source = None;
+        d.recorded.clear();
+        if let Err(e) = self.send(Cmd::Detach { idx }) {
+            warn!("{e}");
+        }
+    }
+
     /// Hand `cmd` to the worker thread; an error when it is gone (it would
     /// otherwise look like success while nothing is applied).
     fn send(&self, cmd: Cmd) -> Result<()> {
@@ -297,7 +325,11 @@ impl RemapEngine {
 
     pub fn snapshots(&self) -> Vec<DeviceRemaps> {
         let g = lock(&self.inner);
-        g.devices.iter().map(DevState::snapshot).collect()
+        g.devices
+            .iter()
+            .filter(|d| d.attached)
+            .map(DevState::snapshot)
+            .collect()
     }
 
     pub fn snapshot(&self, id: &DeviceId) -> Result<DeviceRemaps> {
@@ -734,13 +766,24 @@ impl Worker {
                             failures: 0,
                             left_shared: false,
                         });
-                    } else if self.slots[idx].id != id || self.slots[idx].kind != kind {
+                    } else if self.slots[idx].id != id
+                        || self.slots[idx].kind != kind
+                        || self.slots[idx].pids != pids
+                    {
                         self.ungrab(idx);
                         self.slots[idx].id = id;
                         self.slots[idx].kind = kind;
+                        self.slots[idx].pids = pids;
                         self.slots[idx].retry = Instant::now();
                     }
                     self.set_bindings(idx, bindings);
+                }
+                Cmd::Detach { idx } => {
+                    if self.session.as_ref().is_some_and(|s| s.idx == idx) {
+                        self.session = None;
+                    }
+                    self.slots[idx].pids.clear();
+                    self.set_bindings(idx, HashMap::new());
                 }
                 Cmd::SetBindings { idx, bindings } => self.set_bindings(idx, bindings),
                 Cmd::StartCapture { idx } => {
@@ -793,6 +836,9 @@ impl Worker {
     /// Remaps, or a hotkey that holds keys back on this device.
     fn wants_grab(&self, idx: usize) -> bool {
         let s = &self.slots[idx];
+        if s.pids.is_empty() {
+            return false;
+        }
         !s.bindings.is_empty()
             || self.hotkeys.as_ref().is_some_and(|hk| {
                 hk.wants_grab(s.id.vendor_id, &s.pids, s.kind == DeviceKind::Keyboard)
@@ -803,6 +849,7 @@ impl Worker {
     fn publish_remaps(&self) {
         let Some(hk) = &self.hotkeys else { return };
         let devices = (lock(&self.inner).devices.iter())
+            .filter(|d| d.attached)
             .map(|d| RemapDevice {
                 name: d.name.clone(),
                 vendor_id: d.id.vendor_id,
@@ -923,6 +970,10 @@ impl Worker {
 
     fn read_listeners(&mut self) {
         let Some(hk) = &self.hotkeys else { return };
+        if self.listeners.is_empty() {
+            return;
+        }
+        let owners = self.node_owners();
         let now = Instant::now();
         // A node that fails (unplugged) is dropped; the matcher releases its
         // keys on the next sync.
@@ -930,7 +981,8 @@ impl Worker {
             Ok(iter) => {
                 for ev in iter {
                     if let EventSummary::Key(_, code, value) = ev.destructure() {
-                        hk.key(l.node, code.code(), value, now);
+                        let v = hk.key(l.node, code.code(), value, now);
+                        self.mapper.apply_verdict(&owners, v);
                     }
                 }
                 true
@@ -1284,6 +1336,9 @@ impl Worker {
             let d = &mut g.devices[idx];
             let before = d.last_error.clone();
             f(d);
+            if !d.attached {
+                return;
+            }
             (d.snapshot(), d.error_event(before.as_deref()))
         };
         let _ = self.events.send(AdapterEvent::RemapsUpdated(snap));
@@ -1505,14 +1560,14 @@ impl Worker {
     }
 
     fn flush(&mut self) {
-        let out = self.mapper.take();
-        if out.is_empty() {
-            return;
-        }
         let Some(virt) = self.virt.as_mut() else {
+            self.mapper.out.clear();
             return;
         };
-        if let Err(e) = virt.emit(&out) {
+        if let Err(e) = self
+            .mapper
+            .emit(self.hotkeys.as_ref(), |out| virt.emit(out))
+        {
             // Fail safe: a grabbed device we cannot forward would eat all input.
             warn!("uinput emit: {e}; releasing all devices");
             self.virt = None;
@@ -1544,21 +1599,8 @@ fn route(
         (hotkeys, node, ev.destructure())
     {
         let v = hk.key(node, code.code(), value, now);
-        let slot = |n: Node| owners.iter().find(|o| o.0 == n).map(|o| o.1);
-        for (n, c) in v.press {
-            if let Some(s) = slot(n) {
-                mapper.forward(s, InputEvent::new(EventType::KEY.0, c, 1));
-            }
-        }
-        // Apps saw the chord's modifiers go down: they see them go up now,
-        // and never the half chord.
-        for (n, c) in v.release {
-            if let Some(s) = slot(n) {
-                mapper.release_forwarded(s, |k| k == c);
-            }
-        }
         // A remapped key still goes to its remap (the user chose both).
-        if v.swallow && !bindings.contains_key(&code.code()) {
+        if mapper.apply_verdict(owners, v) && !bindings.contains_key(&code.code()) {
             mapper.scan.remove(&idx);
             return;
         }
@@ -1924,6 +1966,23 @@ fn push_key(out: &mut Vec<InputEvent>, held: &mut BTreeMap<u16, u32>, code: u16,
 }
 
 impl Mapper {
+    /// A listener can complete or spoil a chord whose modifiers are grabbed.
+    /// Only the trigger's own swallow decision is irrelevant on a listener.
+    fn apply_verdict(&mut self, owners: &[(Node, usize)], v: Verdict) -> bool {
+        let slot = |n: Node| owners.iter().find(|o| o.0 == n).map(|o| o.1);
+        for (n, c) in v.press {
+            if let Some(s) = slot(n) {
+                self.forward(s, InputEvent::new(EventType::KEY.0, c, 1));
+            }
+        }
+        for (n, c) in v.release {
+            if let Some(s) = slot(n) {
+                self.release_forwarded(s, |k| k == c);
+            }
+        }
+        v.swallow
+    }
+
     /// An event of grabbed slot `dev`: to its binding, or forwarded.
     fn event(
         &mut self,
@@ -1957,7 +2016,12 @@ impl Mapper {
     /// Pass an unbound event of slot `dev` through unchanged.
     fn forward(&mut self, dev: usize, ev: InputEvent) {
         if ev.event_type() == EventType::KEY {
-            hold(&mut self.forwarded, (dev, ev.code()), ev.value());
+            // A binding removed mid-press never forwarded its source down.
+            let id = (dev, ev.code());
+            if ev.value() != 1 && !self.forwarded.contains_key(&id) {
+                return;
+            }
+            hold(&mut self.forwarded, id, ev.value());
             if !hold(&mut self.held, ev.code(), ev.value()) {
                 return;
             }
@@ -2119,6 +2183,39 @@ impl Mapper {
 
     fn next_deadline(&self) -> Option<Instant> {
         self.runners.values().map(|r| r.next).min()
+    }
+
+    /// Block voice output before emitting modifier presses and until their
+    /// releases have gone out. A failed write destroys the virtual keyboard.
+    fn emit(
+        &mut self,
+        hotkeys: Option<&HotkeyLink>,
+        write: impl FnOnce(&[InputEvent]) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let out = self.take();
+        if out.is_empty() {
+            return Ok(());
+        }
+        let Some(hk) = hotkeys else {
+            return write(&out);
+        };
+        let modifiers = out
+            .iter()
+            .filter(|e| e.event_type() == EventType::KEY && is_modifier(e.code()));
+        let changed = modifiers.clone().next().is_some();
+        if changed {
+            hk.virtual_modifiers(
+                modifiers.filter(|e| e.value() == 1).map(|e| e.code()),
+                false,
+            );
+        }
+        let result = write(&out);
+        if result.is_err() {
+            hk.virtual_modifiers(std::iter::empty(), true);
+        } else if changed {
+            hk.virtual_modifiers(self.held.keys().copied().filter(|&k| is_modifier(k)), true);
+        }
+        result
     }
 
     fn take(&mut self) -> Vec<InputEvent> {
@@ -2510,6 +2607,7 @@ mod tests {
 
     fn dev_state() -> DevState {
         DevState {
+            attached: true,
             id: DeviceId {
                 vendor_id: 0x046d,
                 product_id: 0x40a8,
@@ -2748,6 +2846,66 @@ mod tests {
     }
 
     #[test]
+    fn unbinding_a_held_source_cannot_release_another_slots_key() {
+        let mut m = Mapper::default();
+        let now = Instant::now();
+        let key = |value| InputEvent::new(EventType::KEY.0, A.0, value);
+        m.forward(0, key(1));
+        m.event(
+            1,
+            &HashMap::from([(A.0, RemapBinding::tap(A, B))]),
+            key(1),
+            now,
+        );
+        m.stop_device(1);
+        assert_eq!(keys(&mut m), [(A.0, 1), (B.0, 1), (B.0, 0)]);
+        for value in [2, 0] {
+            m.event(1, &HashMap::new(), key(value), now);
+        }
+        assert!(keys(&mut m).is_empty());
+        assert_eq!(m.held.get(&A.0), Some(&1));
+        m.forward(0, key(0));
+        assert_eq!(keys(&mut m), [(A.0, 0)]);
+    }
+
+    #[test]
+    fn remapped_modifiers_block_voice_until_the_last_release_is_written() {
+        use crate::hotkeys::HotkeyService;
+        use hako_core::hotkey::KEY_LEFTCTRL;
+
+        let svc = HotkeyService::default();
+        let hk = svc.link();
+        let mut m = Mapper::default();
+        let ctrl = EvdevKey(KEY_LEFTCTRL);
+        let tap = RemapBinding::tap(A, ctrl);
+        let mac = macro_binding(
+            vec![step(ctrl, true, 0), step(ctrl, false, 10)],
+            MacroRepeat::Once,
+            50,
+        );
+        let now = Instant::now();
+        let write = |_: &[InputEvent]| {
+            assert_eq!(svc.held_modifiers(), [KEY_LEFTCTRL]);
+            Ok(())
+        };
+        m.key(0, &tap, 1, now);
+        m.emit(Some(&hk), write).unwrap();
+        m.key(1, &mac, 1, now);
+        m.key(0, &tap, 0, now);
+        m.emit(Some(&hk), write).unwrap();
+        assert_eq!(svc.held_modifiers(), [KEY_LEFTCTRL]);
+        m.tick(at(now, 10));
+        m.emit(Some(&hk), write).unwrap();
+        assert!(svc.held_modifiers().is_empty());
+
+        m.key(0, &tap, 1, now);
+        assert!(m
+            .emit(Some(&hk), |_| Err(std::io::Error::other("gone")))
+            .is_err());
+        assert!(svc.held_modifiers().is_empty());
+    }
+
+    #[test]
     fn recorder_delays_are_relative_and_clamped() {
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
         let mut r = Recorder::default();
@@ -2823,6 +2981,7 @@ mod tests {
         std::fs::write(&file, "version = [").unwrap();
         let err = load_bindings(&paths, 0x046d, &[0x40a8]).unwrap_err();
         let mut d = DevState {
+            attached: true,
             id: DeviceId {
                 vendor_id: 0x046d,
                 product_id: 0x40a8,
@@ -2937,6 +3096,10 @@ mod tests {
             engine.snapshot(&other).unwrap().device_id,
             Some(other.clone())
         );
+        engine.detach(&mouse);
+        assert!(engine.snapshot(&mouse).is_err());
+        assert!(engine.snapshot(&other).is_ok());
+        assert_eq!(engine.snapshots().len(), 2);
         // Its own other PID is still the same device.
         let wired = dev(0x0001, "usb");
         engine.attach(
@@ -3282,6 +3445,54 @@ mod tests {
             route(&mut m, Some(&hk), &owners, (0, Some(3)), &bindings, ev, t0);
         }
         assert_eq!(keys(&mut m), [(x, 1), (x, 0)]);
+        assert!(m.held.is_empty() && m.forwarded.is_empty());
+    }
+
+    #[test]
+    fn a_listener_completing_a_block_chord_releases_the_grabbed_modifier() {
+        use crate::hotkeys::HotkeyService;
+        use hako_core::hotkey::{
+            HotkeyAction, HotkeyBinding, PassThrough, KEY_LEFTCTRL, KEY_SPACE,
+        };
+
+        let svc = HotkeyService::with_bindings(vec![HotkeyBinding {
+            pass: PassThrough::Block,
+            ..HotkeyBinding::new(
+                "d",
+                HotkeyAction::VoiceTranscribe,
+                &[KEY_LEFTCTRL, KEY_SPACE],
+            )
+        }]);
+        svc.set_active(BTreeSet::from([HotkeyAction::VoiceTranscribe]));
+        let hk = svc.link();
+        let now = Instant::now();
+        let info = |grabbed| NodeInfo {
+            product_ids: vec![1],
+            grabbed,
+            ..NodeInfo::default()
+        };
+        hk.sync_nodes(BTreeMap::from([(3, info(true)), (4, info(false))]), now);
+        let mut m = Mapper::default();
+        let owners = [(3, 0)];
+        let ctrl = |m: &mut Mapper, value| {
+            let ev = InputEvent::new(EventType::KEY.0, KEY_LEFTCTRL, value);
+            route(
+                m,
+                Some(&hk),
+                &owners,
+                (0, Some(3)),
+                &HashMap::new(),
+                ev,
+                now,
+            );
+        };
+        ctrl(&mut m, 1);
+        assert_eq!(keys(&mut m), [(KEY_LEFTCTRL, 1)]);
+        assert!(!m.apply_verdict(&owners, hk.key(4, KEY_SPACE, 1, now)));
+        assert_eq!(keys(&mut m), [(KEY_LEFTCTRL, 0)]);
+        m.apply_verdict(&owners, hk.key(4, KEY_SPACE, 0, now));
+        ctrl(&mut m, 0);
+        assert!(keys(&mut m).is_empty());
         assert!(m.held.is_empty() && m.forwarded.is_empty());
     }
 

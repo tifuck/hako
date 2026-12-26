@@ -287,6 +287,44 @@ impl VoiceTab {
     }
 }
 
+/// Keep session boundaries even when several events arrive between frames.
+#[derive(Clone, Default)]
+pub struct Transcript {
+    partial: Option<VoicePartial>,
+    last_session: Option<u64>,
+    active_session: Option<u64>,
+    live: bool,
+    recording: bool,
+}
+
+impl Transcript {
+    pub fn engine(&mut self, engine: &EngineStatus, session: Option<u64>) {
+        let recording = matches!(engine, EngineStatus::Recording);
+        self.live = recording || matches!(engine, EngineStatus::Transcribing);
+        if !self.live || self.active_session != session || (recording && !self.recording) {
+            self.partial = None;
+        }
+        self.active_session = session;
+        self.recording = recording;
+    }
+
+    pub fn partial(&mut self, p: VoicePartial) {
+        // An older session can finish while the next is already recording.
+        let matches = match self.active_session {
+            Some(id) => id == p.session,
+            // Older daemons only include the session on partials.
+            None => self
+                .last_session
+                .is_none_or(|id| p.session > id || (p.session == id && self.partial.is_some())),
+        };
+        if !self.live || !matches {
+            return;
+        }
+        self.last_session = Some(p.session);
+        self.partial = Some(p);
+    }
+}
+
 /// The page's state: daemon state, live preview, catalog view and drafts.
 #[derive(Default)]
 pub struct VoiceUi {
@@ -301,7 +339,7 @@ pub struct VoiceUi {
     /// `PatchVoice` calls sent and not answered yet (the client sets this).
     pub busy: bool,
     /// The utterance being recorded, as recognised so far.
-    partial: Option<VoicePartial>,
+    pub transcript: Transcript,
     pub filter: CatalogFilter,
     /// Quant picked per catalog model (until then Q8_0).
     quants: HashMap<String, String>,
@@ -326,6 +364,7 @@ pub struct VoiceUi {
 impl VoiceUi {
     /// A `GetVoice` / `PatchVoice` answer or a `VoiceUpdated` event.
     pub fn receive(&mut self, state: VoiceState) {
+        self.transcript.engine(&state.engine, state.active_session);
         self.remote = Some(state);
         self.error = None;
     }
@@ -334,6 +373,7 @@ impl VoiceUi {
     pub fn unavailable(&mut self, why: String) {
         self.state = None;
         self.remote = None;
+        self.transcript = Transcript::default();
         self.error = Some(why);
     }
 
@@ -343,7 +383,7 @@ impl VoiceUi {
 
     /// A `VoicePartial` event.
     pub fn partial(&mut self, p: VoicePartial) {
-        self.partial = Some(p);
+        self.transcript.partial(p);
     }
 
     /// Adopt the daemon's state unless edits are on their way or a slider
@@ -410,10 +450,11 @@ impl CommandKind {
     }
 }
 
-/// A user command being added (`index: None`) or edited, as typed.
+/// A user command being added or edited, as typed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CommandDraft {
-    pub index: Option<usize>,
+    /// Index and original value when editing an existing command.
+    pub original: Option<(usize, UserCommand)>,
     /// Phrases, one per line.
     pub phrases: String,
     pub kind: CommandKind,
@@ -440,7 +481,7 @@ fn lines(text: &str) -> Vec<String> {
 impl CommandDraft {
     pub fn edit(index: usize, c: &UserCommand) -> Self {
         let mut d = Self {
-            index: Some(index),
+            original: Some((index, c.clone())),
             phrases: c.say.join("\n"),
             confirm: c.confirm,
             ..Default::default()
@@ -509,9 +550,12 @@ fn check(f: &VoiceFile, op: &VoiceOp) -> Result<(), String> {
 pub fn save_command(f: &VoiceFile, d: &CommandDraft) -> Result<JarvisSettings, String> {
     let mut j = f.jarvis.clone();
     let c = d.build();
-    match d.index {
-        Some(i) if i < j.commands.len() => j.commands[i] = c,
-        _ => j.commands.push(c),
+    match &d.original {
+        Some((i, before)) if j.commands.get(*i) == Some(before) => j.commands[*i] = c,
+        Some(_) => {
+            return Err("This command changed or was removed. Reopen it before saving.".into())
+        }
+        None => j.commands.push(c),
     }
     check(f, &VoiceOp::SetJarvis { jarvis: j.clone() })?;
     Ok(j)
@@ -858,13 +902,29 @@ impl HakoAppUi {
             ui.colored_label(pal().danger, format!("Not saved: {why}"));
             ui.add_space(theme::SPACE_SM);
         }
+        if st.file.jarvis.pause_when_fullscreen && editable {
+            widgets::hint(ui, "Fullscreen detection is unavailable. Wake listening stays off until you clear the old preference and enable listening again.");
+            if widgets::button(ui, "Clear fullscreen preference").clicked() {
+                let mut jarvis = st.file.jarvis.clone();
+                jarvis.enabled = false;
+                jarvis.pause_when_fullscreen = false;
+                edits.push(Edit::Send(VoiceOp::SetJarvis { jarvis }));
+                self.apply_voice(edits, out);
+                return None;
+            }
+        }
         if !st.file.enabled {
             widgets::page_transition(ui, ("voice", None::<VoiceTab>));
             off_card(ui, editable, &mut edits);
             self.apply_voice(edits, out);
             return None;
         }
-        status_card(ui, &st, self.voice.partial.as_ref(), &mut self.voice.tab);
+        status_card(
+            ui,
+            &st,
+            self.voice.transcript.partial.as_ref(),
+            &mut self.voice.tab,
+        );
         let tab = self.voice.tab;
         let labels = VoiceTab::ALL.map(VoiceTab::label);
         let active = VoiceTab::ALL.iter().position(|t| *t == tab).unwrap_or(0);
@@ -1185,15 +1245,6 @@ impl HakoAppUi {
                     format!("{:.0}%", j.sensitivity * 100.0),
                 );
                 j.sensitivity = (sens.round() / 100.0).clamp(0.0, 1.0);
-                if let Some(on) = switch_row(
-                    ui,
-                    "Pause in fullscreen apps",
-                    Some("Games and videos don't wake it"),
-                    j.pause_when_fullscreen,
-                ) {
-                    j.pause_when_fullscreen = on;
-                    send = true;
-                }
                 if let Some(u) = optional_text_row(
                     ui,
                     "Search URL",
@@ -1350,6 +1401,14 @@ impl HakoAppUi {
                 let mut done = false;
                 if let Some(d) = v.command.as_mut() {
                     match command_editor(ui, d, hk, &profiles, out) {
+                        Some(true)
+                            if v.remote
+                                .as_ref()
+                                .is_some_and(|r| r.file.jarvis.commands != *cmds) =>
+                        {
+                            d.error =
+                                Some("Commands changed. Wait for the update before saving.".into());
+                        }
                         Some(true) => match save_command(f, d) {
                             Ok(jarvis) => {
                                 edits.push(Edit::Send(VoiceOp::SetJarvis { jarvis }));
@@ -2833,7 +2892,7 @@ fn command_editor(
     ui.add_space(theme::SPACE_SM);
     theme::inset().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let title = if d.index.is_some() {
+        let title = if d.original.is_some() {
             "Edit command"
         } else {
             "New command"
@@ -3045,7 +3104,7 @@ fn say_section(ui: &mut Ui, f: &VoiceFile) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     #[test]
     fn unreadable_settings_disable_writes_but_not_actions() {
@@ -3068,7 +3127,7 @@ mod tests {
                 (app, Vec::new()),
             );
         h.run_steps(3);
-        assert!(h.get_by_label("Turn on").is_disabled());
+        assert!(h.get_by_label("Turn on").accesskit_node().is_disabled());
         let (app, out) = h.state_mut();
         app.apply_voice(vec![Edit::Send(VoiceOp::SetEnabled { on: true })], out);
         assert!(!app.voice.state().unwrap().file.enabled);
@@ -3078,6 +3137,7 @@ mod tests {
         for label in ["Voice", "Keep the audio too"] {
             assert!(h
                 .get_by_role_and_label(egui::accesskit::Role::CheckBox, label)
+                .accesskit_node()
                 .is_disabled());
         }
         h.get_by_label("Clear history").click();

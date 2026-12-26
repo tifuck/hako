@@ -105,6 +105,7 @@ impl Exchange for Transport {
 pub struct Transport {
     dev: HidrawDevice,
     report_id: u8,
+    pub paired: Option<u16>,
 }
 
 impl Transport {
@@ -112,7 +113,14 @@ impl Transport {
     pub fn open(pid: u16, iface: u32, report_id: u8) -> Result<(Self, String)> {
         let info = find_hidraw(VID, pid, Some(iface))?;
         let dev = HidrawDevice::open(&info.path)?;
-        Ok((Self { dev, report_id }, info.path.display().to_string()))
+        Ok((
+            Self {
+                dev,
+                report_id,
+                paired: None,
+            },
+            info.path.display().to_string(),
+        ))
     }
 
     /// Open the node of `pid` whose report descriptor declares usage `page`
@@ -128,29 +136,36 @@ impl Transport {
             })
             .with_context(|| format!("no {VID:04x}:{pid:04x} node with usage page {page:04x}"))?;
         let dev = HidrawDevice::open(&info.path)?;
-        Ok((Self { dev, report_id }, info.path.display().to_string()))
+        Ok((
+            Self {
+                dev,
+                report_id,
+                paired: None,
+            },
+            info.path.display().to_string(),
+        ))
     }
 
-    /// Send a command and return the next report on this transport's id,
-    /// for replies that do not echo the command (Omni pairing list).
-    pub fn request(&mut self, cmd: &[u8]) -> Result<Packet> {
+    /// Query the list on the very same node the mouse or keyboard uses.
+    pub fn pairing_list(&mut self) -> Result<Vec<u16>> {
         self.dev.drain(Duration::from_millis(1));
-        self.dev.write(&frame(self.report_id, &packet(cmd)))?;
+        self.dev
+            .write(&frame(OMNI_LIST_REPORT, &packet(OMNI_LIST)))?;
         let deadline = Instant::now() + REPLY_TIMEOUT;
         let mut buf = [0u8; PACKET + 1];
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             let Some(n) = read_reply(&mut self.dev, &mut buf, left)? else {
                 break;
             };
-            match unframe(self.report_id, &buf[..n]) {
+            match unframe(OMNI_LIST_REPORT, &buf[..n]) {
                 Some(resp) if resp[0] == 0xff && resp[1] == 0xaa => {
-                    bail!("device rejected {:02x}", cmd[0])
+                    bail!("receiver rejected pairing list request")
                 }
-                Some(resp) => return Ok(resp),
+                Some(resp) => return Ok(parse_paired(&resp)),
                 None => {}
             }
         }
-        bail!("no reply to {:02x}", cmd[0])
+        bail!("no reply to pairing list request")
     }
 
     /// Send a command and wait for its echo.

@@ -356,7 +356,12 @@ impl HotkeysFile {
         let enabled: Vec<_> = self.bindings.iter().filter(|b| b.enabled).collect();
         for (i, a) in enabled.iter().enumerate() {
             for b in &enabled[i + 1..] {
-                if a.scope.overlaps(&b.scope) && side_neutral_set(a) == side_neutral_set(b) {
+                let same_chord = if a.exact_side && b.exact_side {
+                    a.chord() == b.chord()
+                } else {
+                    side_neutral_set(a) == side_neutral_set(b)
+                };
+                if a.scope.overlaps(&b.scope) && same_chord {
                     return Err(format!(
                         "{} and {} use the same chord ({})",
                         a.action.label(),
@@ -499,6 +504,9 @@ pub struct HotkeysState {
 /// Live state of a `StartHotkeyCapture` session (`HotkeyCapture` events).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct HotkeyCaptureState {
+    /// Identifies the Start reply and all its events. Zero for older daemons.
+    #[serde(default)]
+    pub session: u64,
     /// Keys down right now, in press order.
     pub held: Vec<EvdevKey>,
     /// The chord at its largest so far; final once `done`.
@@ -596,6 +604,22 @@ mod tests {
         };
         f.bindings[2] = alt;
         f.validate().unwrap();
+    }
+
+    #[test]
+    fn opposite_sides_are_distinct_only_when_both_bindings_are_exact() {
+        let mut f = HotkeysFile::default();
+        f.bindings[0].exact_side = true;
+        f.bindings.push(HotkeyBinding::new(
+            "alt",
+            HotkeyAction::VoiceTranscribeAlt,
+            &[KEY_RIGHTCTRL, KEY_SPACE],
+        ));
+        assert!(f.validate().unwrap_err().contains("same chord"));
+        f.bindings[2].exact_side = true;
+        f.validate().unwrap();
+        f.bindings[2].keys[0] = EvdevKey(KEY_LEFTCTRL);
+        assert!(f.validate().unwrap_err().contains("same chord"));
     }
 
     #[test]

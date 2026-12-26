@@ -148,6 +148,7 @@ pub trait Backend: Send {
     /// A headset reports its microphone muted (wake words are ignored).
     fn mic_muted(&mut self) -> bool;
     fn recording(&mut self, on: bool);
+    fn jarvis_ended(&mut self);
     fn detect_layout(&mut self) -> String;
     fn sources(&mut self) -> Vec<(String, String)>;
     fn checks(&mut self, out: &OutputSettings) -> Vec<OutputCheck>;
@@ -229,6 +230,10 @@ impl Backend for RealBackend {
 
     fn recording(&mut self, on: bool) {
         self.hotkeys.set_recording(on);
+    }
+
+    fn jarvis_ended(&mut self) {
+        self.hotkeys.jarvis_ended();
     }
 
     fn detect_layout(&mut self) -> String {
@@ -397,6 +402,7 @@ fn placeholder_state() -> VoiceState {
     VoiceState {
         file: VoiceFile::default(),
         engine: EngineStatus::Off,
+        active_session: None,
         loaded: None,
         installed: Vec::new(),
         custom: Vec::new(),
@@ -853,6 +859,7 @@ impl Machine {
                     return;
                 }
                 if let Err(e) = self.start(alt, now) {
+                    self.backend.recording(false);
                     info!("voice: {e}");
                 }
             }
@@ -952,7 +959,13 @@ impl Machine {
         if let Err(e) = self.open_capture() {
             return fail(self, format!("the microphone could not be opened: {e}"));
         }
-        if self.wake.ear.cancel().is_some() {
+        if let Some(kind) = self.cancel_take() {
+            if matches!(kind, Listen::Confirm(_)) {
+                self.backend.jarvis(RunnerIn::Failed {
+                    kind,
+                    message: "dictation started".into(),
+                });
+            }
             debug!("jarvis: the take gave way to dictation");
         }
         self.backend.play(Sound::Start, &cfg.sounds);
@@ -1042,6 +1055,14 @@ impl Machine {
             self.backend.cancel_output(None);
             return;
         };
+        let s = self.abort(i);
+        self.backend.play(Sound::Cancel, &s.cfg.sounds);
+        info!("voice: session {} cancelled", s.id);
+        self.went_idle(now);
+    }
+
+    /// A begun worker reads until End or Cancel and ignores other sessions.
+    fn abort(&mut self, i: usize) -> Session {
         if self.sessions[i].recording {
             self.end_recording(i);
         }
@@ -1051,18 +1072,15 @@ impl Machine {
                 w.send(ToWorker::Msg(WorkerIn::Cancel { session: s.id }));
             }
         }
-        self.backend.cancel_output(Some(s.id));
-        self.backend.cancel_start_ping();
-        self.backend.play(Sound::Cancel, &s.cfg.sounds);
-        info!("voice: session {} cancelled", s.id);
-        self.went_idle(now);
+        if s.clip.is_none() {
+            self.backend.cancel_output(Some(s.id));
+            self.backend.cancel_start_ping();
+        }
+        s
     }
 
     fn fail(&mut self, i: usize, message: String, now: Instant) {
-        if self.sessions[i].recording {
-            self.end_recording(i);
-        }
-        let s = self.sessions.remove(i).expect("index is valid");
+        let s = self.abort(i);
         warn!("voice: session {}: {message}", s.id);
         match s.clip {
             // The runner reports it (and pings).
@@ -1449,7 +1467,8 @@ impl Machine {
             s.id,
             fin.chars().count()
         );
-        if !fin.is_empty() && s.cfg.history.keep > 0 {
+        let keep = s.cfg.history.keep.min(self.file.history.keep);
+        if !fin.is_empty() && keep > 0 {
             let at = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
@@ -1459,8 +1478,9 @@ impl Machine {
                 model: s.model_name(),
                 audio: None,
             };
-            let audio = s.cfg.history.keep_audio.then_some((&s.pcm[..], s.id));
-            match self.history.add(entry, audio, s.cfg.history.keep) {
+            let audio = (s.cfg.history.keep_audio && self.file.history.keep_audio)
+                .then_some((&s.pcm[..], s.id));
+            match self.history.add(entry, audio, keep) {
                 Ok(entries) => self.entries = entries,
                 Err(e) => warn!("voice history: {e:#}"),
             }
@@ -1639,6 +1659,11 @@ impl Machine {
                 if self.load_error.as_ref() != Some(&e) {
                     warn!("voice.toml: {e}");
                     self.load_error = Some(e);
+                    if self.file.enabled {
+                        let mut off = self.file.clone();
+                        off.enabled = false;
+                        self.settings_changed(off, now);
+                    }
                 }
             }
         }
@@ -1843,7 +1868,10 @@ impl Machine {
         let old = std::mem::replace(&mut self.file, file);
         let new = self.file.clone();
         if !new.enabled {
+            self.cancel_take();
+            self.wake.ear = Ear::default();
             self.backend.cancel_output(None);
+            self.backend.cancel_start_ping();
             if let Some(i) = self.recording() {
                 self.end_recording(i);
                 self.sessions.remove(i);
@@ -2024,6 +2052,9 @@ impl Machine {
         }
         p.extend(self.output_error.iter().map(|e| format!("Output: {e}")));
         if self.file.jarvis.enabled {
+            if self.file.jarvis.pause_when_fullscreen {
+                p.push("Jarvis: fullscreen detection is unsupported; wake listening is off".into());
+            }
             p.extend(self.wake.error.iter().map(|e| format!("Jarvis: {e}")));
         }
         p.extend(self.download_error.iter().cloned());
@@ -2042,6 +2073,12 @@ impl Machine {
         let state = VoiceState {
             file: self.file.clone(),
             engine: self.status(),
+            active_session: self
+                .sessions
+                .iter()
+                .rev()
+                .find(|s| s.clip.is_none())
+                .map(|s| s.id),
             loaded: self.loaded.as_ref().map(|(_, c)| c.clone()),
             installed: self.scan.installed.clone(),
             custom: self.scan.custom.clone(),
@@ -2082,7 +2119,7 @@ impl Machine {
         self.unload();
         self.unmute();
         self.download = None;
-        self.wake.ear.cancel();
+        self.cancel_take();
         self.close_wake_capture();
         self.stop_wake_worker();
         self.tell_listening(false);
@@ -2124,13 +2161,16 @@ impl Machine {
 
     /// Jarvis may take commands (Voice usable and Jarvis on).
     fn jarvis_on(&self) -> bool {
-        self.usable() && self.file.jarvis.enabled
+        self.usable() && self.file.jarvis.enabled && !self.file.jarvis.pause_when_fullscreen
     }
 
     /// Open or close the ear (capture, wake-word worker) to match the
     /// settings; tell the runner whether it listens.
     fn wake_sync(&mut self, now: Instant) {
         let wake = self.jarvis_on() && self.scan.kws_ready;
+        if !wake && self.wake.ear.taking() == Some(Listen::Wake) {
+            self.cancel_take();
+        }
         if wake || (self.usable() && self.wake.ear.taking().is_some()) {
             let stale = self.wake.capture.is_none() || self.wake.capture_mic != self.file.mic;
             if stale && self.wake.capture_retry.is_none_or(|at| now >= at) {
@@ -2144,10 +2184,10 @@ impl Machine {
                 }
             }
             if self.wake.capture.is_none() {
-                self.wake.ear.cancel();
+                self.cancel_take();
             }
         } else {
-            self.wake.ear.cancel();
+            self.cancel_take();
             self.close_wake_capture();
         }
         let listens_for = (
@@ -2293,15 +2333,27 @@ impl Machine {
         self.backend.play(Sound::Start, &self.file.sounds);
     }
 
+    fn cancel_take(&mut self) -> Option<Listen> {
+        let kind = self.wake.ear.cancel();
+        if kind == Some(Listen::Push) {
+            self.backend.jarvis_ended();
+        }
+        kind
+    }
+
     /// The push-to-command hotkey.
     fn push_to_command(&mut self, edge: HotkeyEdge, now: Instant) {
         let taking = self.wake.ear.taking() == Some(Listen::Push);
         match edge {
             HotkeyEdge::Start | HotkeyEdge::Fire if !taking => {
-                if !self.usable() || self.recording().is_some() {
+                if !self.usable()
+                    || self.recording().is_some()
+                    || matches!(self.wake.ear.taking(), Some(Listen::Confirm(_)))
+                {
+                    self.backend.jarvis_ended();
                     return;
                 }
-                self.wake.ear.cancel();
+                self.cancel_take();
                 self.wake.ear.begin(Listen::Push, now);
                 self.wake_sync(now);
                 if self.wake.capture.is_none() {
@@ -2317,7 +2369,7 @@ impl Machine {
             }
             HotkeyEdge::Discard => {
                 if taking {
-                    self.wake.ear.cancel();
+                    self.cancel_take();
                     self.backend.play(Sound::Cancel, &self.file.sounds);
                 }
             }
@@ -2327,6 +2379,9 @@ impl Machine {
     /// A take is complete: transcribed by the dictation model (in order
     /// behind any dictation), then the runner gets the text.
     fn take_done(&mut self, (kind, pcm): (Listen, Vec<f32>), now: Instant) {
+        if kind == Listen::Push {
+            self.backend.jarvis_ended();
+        }
         let Some(model) = self.file.model.clone().filter(|_| self.usable()) else {
             return;
         };
@@ -2361,6 +2416,9 @@ impl Machine {
 
     /// What the runner asks for.
     fn jarvis_says(&mut self, out: JarvisOut, now: Instant) {
+        if !self.file.enabled && !matches!(out, JarvisOut::Confirm(_)) {
+            return;
+        }
         let ctx = || Ctx {
             method: self.file.output.method,
             out: self.file.output.clone(),
@@ -2383,12 +2441,20 @@ impl Machine {
                 self.backend.play(sound, &self.file.sounds);
                 self.wake.last = Some(outcome);
             }
-            JarvisOut::Confirm => {
-                if self.usable() && self.wake.ear.taking().is_none() {
-                    self.wake.ear.begin(Listen::Confirm, now);
+            JarvisOut::Confirm(id) => {
+                let kind = Listen::Confirm(id);
+                if self.usable() && self.recording().is_none() && self.wake.ear.taking().is_none() {
+                    self.wake.ear.begin(kind, now);
                     self.wake_sync(now);
-                    self.backend.play(Sound::Start, &self.file.sounds);
+                    if self.wake.ear.taking() == Some(kind) {
+                        self.backend.play(Sound::Start, &self.file.sounds);
+                        return;
+                    }
                 }
+                self.backend.jarvis(RunnerIn::Failed {
+                    kind,
+                    message: "microphone unavailable".into(),
+                });
             }
             JarvisOut::Type(text) => {
                 let job = Job::Text(ctx(), text);

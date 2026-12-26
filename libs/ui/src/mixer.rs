@@ -1691,7 +1691,7 @@ fn apps_row(ui: &mut Ui, i: &Input, apps: &[String], st: &MixerState, edits: &mu
                 };
                 let free = on || apps.len() < MAX_SOURCES;
                 if ui
-                    .add_enabled(free, egui::SelectableLabel::new(on, text))
+                    .add_enabled(free, egui::Button::selectable(on, text))
                     .clicked()
                 {
                     edits.push(Edit::Send(set_app(i, app, !on)));
@@ -1794,21 +1794,22 @@ fn merge_link(ui: &mut Ui, i: &Input, sources: &[Source], st: &MixerState, edits
                 .color(pal().accent),
         )
         .frame(false);
-        egui::menu::menu_custom_button(ui, link, |ui| {
-            if free.is_empty() {
-                widgets::hint(ui, "No other capture devices found");
-            }
-            for d in &free {
-                let text = format!("{} · {}", d.description, channels(d));
-                if ui.button(text).clicked() {
-                    edits.push(Edit::Send(merge_device(i, d)));
-                    ui.close_menu();
+        egui::containers::menu::MenuButton::from_button(link)
+            .ui(ui, |ui| {
+                if free.is_empty() {
+                    widgets::hint(ui, "No other capture devices found");
                 }
-            }
-        })
-        .response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Mix two or more devices into this one strip");
+                for d in &free {
+                    let text = format!("{} · {}", d.description, channels(d));
+                    if ui.button(text).clicked() {
+                        edits.push(Edit::Send(merge_device(i, d)));
+                        ui.close();
+                    }
+                }
+            })
+            .0
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Mix two or more devices into this one strip");
     });
 }
 

@@ -13,21 +13,25 @@ import json
 import math
 import os
 import select
+import shutil
 import signal
 import subprocess
 import sys
 import time
 
 
-CODEX_BIN = os.environ.get(
-    "CODEX_BIN", os.path.expanduser("~/.local/bin/codex")
-)
-CLAUDE_BIN = os.environ.get(
-    "CLAUDE_BIN", os.path.expanduser("~/.local/bin/claude")
-)
-GROK_BIN = os.environ.get(
-    "GROK_BIN", os.path.expanduser("~/.grok/bin/grok")
-)
+def cli_path(name, fallback):
+    override = os.environ.get(name.upper() + "_BIN")
+    if override is not None:
+        return override
+    # GNOME's PATH may not include the CLI's per-user install directory.
+    path = shutil.which(name)
+    return os.path.abspath(path) if path else os.path.expanduser(fallback)
+
+
+CODEX_BIN = cli_path("codex", "~/.local/bin/codex")
+CLAUDE_BIN = cli_path("claude", "~/.local/bin/claude")
+GROK_BIN = cli_path("grok", "~/.grok/bin/grok")
 REQUEST_TIMEOUT_SECONDS = 15
 MAX_LINE_BYTES = 1024 * 1024
 MAX_IGNORED_FRAMES = 256

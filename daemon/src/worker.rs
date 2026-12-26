@@ -79,6 +79,11 @@ enum Cmd {
         value: SettingValue,
         reply: Reply,
     },
+    Profile {
+        key: SettingKey,
+        value: SettingValue,
+        reply: Reply,
+    },
     SetMany {
         values: Vec<(SettingKey, SettingValue)>,
         reply: Reply,
@@ -219,6 +224,14 @@ impl DeviceHandle {
 
     pub async fn set(&self, key: SettingKey, value: SettingValue) -> Result<DeviceSnapshot> {
         self.call(|reply| Cmd::Set { key, value, reply }).await
+    }
+
+    pub async fn set_from_profile(
+        &self,
+        key: SettingKey,
+        value: SettingValue,
+    ) -> Result<DeviceSnapshot> {
+        self.call(|reply| Cmd::Profile { key, value, reply }).await
     }
 
     /// Every value is checked before any is written; the driver writes them together.
@@ -499,11 +512,23 @@ fn run(
     let mut was_connected = shared.lock().unwrap_or_else(|p| p.into_inner()).connected;
     let mut connected_since = Instant::now();
     let mut crash_cleared = false;
+    let mut processed_command = false;
     loop {
-        match rx.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
+        // recv_timeout prefers queued commands even with a zero timeout.
+        // Alternate when both are due, including for a slow tick.
+        let wait = next_tick.saturating_duration_since(Instant::now());
+        let message = if processed_command && wait.is_zero() {
+            Err(RecvTimeoutError::Timeout)
+        } else {
+            rx.recv_timeout(wait)
+        };
+        processed_command = message.is_ok();
+        match message {
             // The caller timed out and was told the write failed: it must
             // not land on the device later.
-            Ok(Cmd::Set { key, reply, .. }) if reply.is_closed() => {
+            Ok(Cmd::Set { key, reply, .. } | Cmd::Profile { key, reply, .. })
+                if reply.is_closed() =>
+            {
                 info!(
                     "{}: dropped {} nobody waits for",
                     adapter.id().key(),
@@ -512,6 +537,10 @@ fn run(
             }
             Ok(Cmd::Set { key, value, reply }) => {
                 let result = set_checked(adapter.as_mut(), &mut gate, key, value);
+                settle(result, gate.view(adapter.as_ref()), reply);
+            }
+            Ok(Cmd::Profile { key, value, reply }) => {
+                let result = set_profile_checked(adapter.as_mut(), &mut gate, key, value);
                 settle(result, gate.view(adapter.as_ref()), reply);
             }
             Ok(Cmd::SetMany { reply, .. }) if reply.is_closed() => {
@@ -612,6 +641,23 @@ fn repair_saved(a: &mut dyn DeviceAdapter, gate: &mut Gate) {
             warn!("{}: could not repair {key}: {e:#}", snap.name);
         }
     }
+}
+
+/// A user may have enabled save mode since the hub took the profile snapshot.
+fn set_profile_checked(
+    a: &mut dyn DeviceAdapter,
+    gate: &mut Gate,
+    key: SettingKey,
+    value: SettingValue,
+) -> Result<()> {
+    let snap = a.snapshot();
+    if matches!(key, SettingKey::OnboardWrites | SettingKey::SaveToDevice)
+        || snap.controls.iter().any(|c| c.key == key && c.persistent)
+        || snap.settings.get(SettingKey::SaveToDevice.as_str()) == Some(&SettingValue::Bool(true))
+    {
+        return Err(Refused::new("invalid_value", "profiles cannot write onboard memory").into());
+    }
+    set_checked(a, gate, key, value)
 }
 
 /// Every write is checked against the control the driver declares for it, so
@@ -1106,6 +1152,25 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_cannot_use_a_newly_enabled_save_mode() {
+        let paths = temp_paths("profile-gate");
+        let mut a = fake();
+        let mut gate = Gate::load(paths.clone(), a.id.config_stem());
+        gate.set(true).unwrap();
+        a.saving = true;
+        let dpi = SettingValue::Int(500);
+        assert!(set_profile_checked(&mut a, &mut gate, SettingKey::Dpi, dpi.clone()).is_err());
+        a.saving = false;
+        assert!(
+            set_profile_checked(&mut a, &mut gate, SettingKey::DpiStage1, dpi.clone()).is_err()
+        );
+        assert!(a.writes.is_empty());
+        set_profile_checked(&mut a, &mut gate, SettingKey::Dpi, dpi).unwrap();
+        assert_eq!(a.writes, [SettingKey::Dpi]);
+        let _ = std::fs::remove_dir_all(paths.root);
+    }
+
+    #[test]
     fn a_set_whose_caller_gave_up_is_not_written() {
         let paths = temp_paths("stale-set");
         let a = fake();
@@ -1385,6 +1450,32 @@ mod tests {
                 Duration::from_secs(3600)
             }
         }
+    }
+
+    #[test]
+    fn an_overdue_tick_runs_even_with_another_command_queued() {
+        let paths = temp_paths("tick-queued");
+        let (tx, rx) = mpsc::channel();
+        let (worker, requests) = mpsc::channel();
+        let a = Woken {
+            fake: fake(),
+            fast: false,
+            worker,
+            ack: mpsc::channel().0,
+        };
+        let gate = Gate::load(paths.clone(), a.id().config_stem());
+        let shared = Arc::new(Mutex::new(gate.view(&a)));
+        let (reply, _answer) = oneshot::channel();
+        tx.send(Cmd::Set {
+            key: SettingKey::Dpi,
+            value: SettingValue::Int(400),
+            reply,
+        })
+        .unwrap();
+        tx.send(Cmd::Shutdown(mpsc::channel().0)).unwrap();
+        run(Box::new(a), gate, rx, shared, broadcast::channel(4).0);
+        assert!(matches!(requests.try_recv(), Ok(Cmd::Shutdown(_))));
+        let _ = std::fs::remove_dir_all(paths.root);
     }
 
     #[test]

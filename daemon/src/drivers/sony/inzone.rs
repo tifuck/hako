@@ -398,6 +398,7 @@ pub(super) fn open(spec: &'static Spec, pid: u16, ctx: &DriverCtx) -> Opened {
         ambient: None,
         auto_off_last: AUTO_OFF_LAST_DEFAULT,
         online: false,
+        stored_read: false,
         last_poll: None,
         failures: 0,
         last_error: None,
@@ -437,6 +438,8 @@ struct InzoneAdapter {
     /// Last non-zero auto-off minutes (the headset's "last setting time").
     auto_off_last: u8,
     online: bool,
+    /// Stored settings have been queried since the last link loss.
+    stored_read: bool,
     last_poll: Option<Instant>,
     failures: u8,
     last_error: Option<String>,
@@ -493,28 +496,37 @@ impl InzoneAdapter {
                 Reading::Setting(k, v) => merge_setting(&mut self.settings, k, v),
             }
         }
+        if !self.online {
+            self.stored_read = false;
+        }
     }
 
     fn set_offline(&mut self) {
         self.online = false;
+        self.stored_read = false;
         for b in &mut self.batteries {
             (b.percent, b.charging, b.present) = (None, false, false);
         }
     }
 
+    fn read_stored(&mut self) -> Result<()> {
+        for eid in stored_ids(self.spec) {
+            self.request(eid, GET, &[])?;
+        }
+        self.stored_read = self.online;
+        Ok(())
+    }
+
     fn poll(&mut self) -> Result<()> {
         self.last_poll = Some(Instant::now());
-        let was_online = self.online;
         if self.request(EID_BATTERY, GET, &[])?.is_none() {
             self.set_offline();
         }
         if !self.online {
             return Ok(());
         }
-        if !was_online {
-            for eid in stored_ids(self.spec) {
-                self.request(eid, GET, &[])?;
-            }
+        if !self.stored_read {
+            self.read_stored()?;
         }
         for eid in poll_ids(self.spec) {
             self.request(eid, GET, &[])?;
@@ -595,10 +607,15 @@ impl DeviceAdapter for InzoneAdapter {
         for ev in &events {
             self.apply(ev);
         }
-        if self.last_poll.is_some_and(|t| t.elapsed() < POLL) {
+        let result = if self.online && !self.stored_read {
+            // An unsolicited battery report can bring the link back between polls.
+            self.read_stored()
+        } else if self.last_poll.is_some_and(|t| t.elapsed() < POLL) {
             return Ok(());
-        }
-        match self.poll() {
+        } else {
+            self.poll()
+        };
+        match result {
             Ok(()) => {
                 self.failures = 0;
                 self.last_error = None;
@@ -944,6 +961,7 @@ mod tests {
             ambient: None,
             auto_off_last: AUTO_OFF_LAST_DEFAULT,
             online: false,
+            stored_read: false,
             last_poll: None,
             failures: 0,
             last_error: None,
@@ -990,6 +1008,24 @@ mod tests {
             sent.lock().unwrap().last(),
             Some(&(EID_AUTO_OFF, SET, vec![15, 15]))
         );
+
+        // A link loss and return between polls must also refresh stored settings.
+        a.dev = Some(Box::new(FakeDongle {
+            values: [(EID_GUIDANCE, vec![0])].into(),
+            sent: sent.clone(),
+            replies: [
+                event(EID_BATTERY, NTFY, 1, &[0, 0xff]),
+                event(EID_BATTERY, NTFY, 1, &[0, 75]),
+            ]
+            .into(),
+        }));
+        a.tick().unwrap();
+        assert_eq!(a.batteries[0].percent, Some(75));
+        assert_eq!(
+            hako_core::config::get_setting(&a.settings, K::VoicePrompts),
+            Some(&SettingValue::Bool(false))
+        );
+        assert_eq!(sets(&sent), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1024,6 +1060,7 @@ mod tests {
             ambient: None,
             auto_off_last: AUTO_OFF_LAST_DEFAULT,
             online: true,
+            stored_read: true,
             last_poll: None,
             failures: 0,
             last_error: None,
@@ -1072,6 +1109,7 @@ mod tests {
             ambient: None,
             auto_off_last: AUTO_OFF_LAST_DEFAULT,
             online: true,
+            stored_read: true,
             last_poll: None,
             failures: 0,
             last_error: None,
@@ -1124,6 +1162,7 @@ mod tests {
                 ambient: None,
                 auto_off_last: AUTO_OFF_LAST_DEFAULT,
                 online: true,
+                stored_read: true,
                 last_poll: None,
                 failures: 0,
                 last_error: None,

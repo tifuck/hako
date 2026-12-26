@@ -22,6 +22,7 @@ use hako_core::voice::{
     PatchVoiceParams, VoiceAction, VoiceControlParams, VoicePartial, VoiceState,
 };
 use hako_core::{read_json_frame, write_json_frame};
+use hako_ui::voice::Transcript;
 use hako_ui::widgets::{Tone, UpdateOffer};
 use hako_ui::{HakoAppUi, UiCommand};
 use std::path::PathBuf;
@@ -118,11 +119,9 @@ struct App {
     mixer_rev: u64,
     /// `ClientState::net_rev` the UI has seen.
     net_rev: u64,
-    /// `ClientState::hotkeys_rev` / `voice_rev` / `capture_rev` /
-    /// `partial_rev` the UI has seen.
+    /// `ClientState::hotkeys_rev` / `voice_rev` / `partial_rev` the UI has seen.
     hotkeys_rev: u64,
     voice_rev: u64,
-    capture_rev: u64,
     partial_rev: u64,
     /// `ClientState::settings_rev` the UI has adopted.
     settings_rev: u64,
@@ -200,17 +199,25 @@ struct ClientState {
     hotkeys_rev: u64,
     /// `PatchHotkeys` calls sent and not yet answered.
     hotkeys_pending: usize,
-    /// Latest chord capture state; `capture_rev` counts changes.
-    capture: Option<HotkeyCaptureState>,
-    capture_rev: u64,
+    /// Only a Detect requested by this window may consume capture events.
+    capture: Option<PendingCapture>,
     /// Latest Voice state, like `hotkeys`.
     voice: Option<Result<VoiceState, String>>,
     voice_rev: u64,
     /// `PatchVoice` calls sent and not yet answered.
     voice_pending: usize,
     /// Latest live transcript; `partial_rev` counts changes.
-    partial: Option<VoicePartial>,
+    transcript: Transcript,
     partial_rev: u64,
+}
+
+/// Bound the wait even if the event subscription loses the final chord.
+const CAPTURE_LIMIT: Duration = Duration::from_secs(10);
+
+struct PendingCapture {
+    deadline: Instant,
+    session: Option<u64>,
+    latest: Option<HotkeyCaptureState>,
 }
 
 impl ClientState {
@@ -229,12 +236,64 @@ impl ClientState {
         self.hotkeys_rev += 1;
     }
 
-    fn set_capture(&mut self, c: HotkeyCaptureState) {
-        self.capture = Some(c);
-        self.capture_rev += 1;
+    fn begin_capture(&mut self, deadline: Instant) {
+        self.capture = Some(PendingCapture {
+            deadline,
+            session: None,
+            latest: None,
+        });
+    }
+
+    fn capture_event(&mut self, c: HotkeyCaptureState) {
+        let Some(pending) = &mut self.capture else {
+            return;
+        };
+        if c.session != 0 {
+            // A later capture from another window supersedes ours, even
+            // when the start event was lost. Ignore older buffered events.
+            match pending.session {
+                Some(id) if c.session > id => self.capture = None,
+                Some(id) if c.session < id => {}
+                _ => pending.latest = Some(c),
+            }
+            return;
+        }
+        // Older daemons don't number captures. Require the start event too.
+        let start = c == HotkeyCaptureState::default();
+        if start && pending.latest.is_some() {
+            // Another window replaced this capture.
+            self.capture = None;
+        } else if start || pending.latest.is_some() {
+            pending.latest = Some(c);
+        }
+    }
+
+    fn poll_capture(&mut self) -> Option<HotkeyCaptureState> {
+        let pending = self.capture.as_ref()?;
+        if self.error.is_some() || Instant::now() >= pending.deadline {
+            self.capture = None;
+            return None;
+        }
+        // The event connection may deliver even the final chord before
+        // the command connection returns the start acknowledgement.
+        let c = pending
+            .latest
+            .as_ref()
+            .filter(|c| pending.session == Some(c.session))
+            .cloned()
+            .unwrap_or_default();
+        if c.done {
+            self.capture = None;
+        }
+        Some(c)
     }
 
     fn set_voice(&mut self, v: Result<VoiceState, String>) {
+        match &v {
+            Ok(state) => self.transcript.engine(&state.engine, state.active_session),
+            Err(_) => self.transcript = Transcript::default(),
+        }
+        self.partial_rev += 1;
         self.voice = Some(v);
         self.voice_rev += 1;
     }
@@ -346,6 +405,18 @@ impl Feedback {
 
 enum ClientCmd {
     Call(Method, serde_json::Value, Feedback),
+    PatchHotkeys(serde_json::Value, Option<ClearRemapParams>),
+    StartHotkeyCapture(Instant),
+}
+
+impl ClientCmd {
+    fn method(&self) -> Method {
+        match self {
+            Self::Call(method, ..) => *method,
+            Self::PatchHotkeys(..) => Method::PatchHotkeys,
+            Self::StartHotkeyCapture(_) => Method::StartHotkeyCapture,
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -433,7 +504,6 @@ fn main() -> Result<()> {
         net_rev: 0,
         hotkeys_rev: 0,
         voice_rev: 0,
-        capture_rev: 0,
         partial_rev: 0,
         settings_rev: 0,
         rt: rt.handle().clone(),
@@ -515,11 +585,10 @@ impl eframe::App for App {
                     None => {}
                 }
             }
-            if st.capture_rev != self.capture_rev {
-                self.capture_rev = st.capture_rev;
-                if let Some(c) = &st.capture {
-                    self.ui.hotkeys.capture_update(c.clone());
-                }
+            if let Some(c) = st.poll_capture() {
+                self.ui.hotkeys.capture_update(c);
+            } else {
+                self.ui.hotkeys.invalidate_capture();
             }
             self.ui.voice.busy = st.voice_pending > 0;
             if st.voice_rev != self.voice_rev {
@@ -532,9 +601,7 @@ impl eframe::App for App {
             }
             if st.partial_rev != self.partial_rev {
                 self.partial_rev = st.partial_rev;
-                if let Some(p) = &st.partial {
-                    self.ui.voice.partial(p.clone());
-                }
+                self.ui.voice.transcript.clone_from(&st.transcript);
             }
             // Adopt server settings once every call is answered, so a
             // refused edit flips back but a reply doesn't clobber a newer edit.
@@ -741,16 +808,13 @@ impl eframe::App for App {
                     serde_json::Value::Null,
                     Feedback::quiet("Couldn't load the hotkeys"),
                 ),
-                UiCommand::PatchHotkeys(ops) => ClientCmd::Call(
-                    Method::PatchHotkeys,
+                UiCommand::PatchHotkeys { ops, clear_remap } => ClientCmd::PatchHotkeys(
                     to(serde_json::to_value(PatchHotkeysParams { ops })),
-                    Feedback::quiet("Couldn't change the hotkey"),
+                    clear_remap,
                 ),
-                UiCommand::StartHotkeyCapture => ClientCmd::Call(
-                    Method::StartHotkeyCapture,
-                    serde_json::Value::Null,
-                    Feedback::quiet("Couldn't start listening for keys"),
-                ),
+                UiCommand::StartHotkeyCapture => {
+                    ClientCmd::StartHotkeyCapture(Instant::now() + CAPTURE_LIMIT)
+                }
                 UiCommand::CancelHotkeyCapture => ClientCmd::Call(
                     Method::CancelHotkeyCapture,
                     serde_json::Value::Null,
@@ -772,7 +836,7 @@ impl eframe::App for App {
                     Feedback::quiet("Couldn't control dictation"),
                 ),
             };
-            let &ClientCmd::Call(method, ..) = &cmd;
+            let method = cmd.method();
             // Sent under the lock `go_offline` drains in, so a command never
             // waits in the queue for the next connection.
             let mut s = self.state.lock().unwrap();
@@ -788,6 +852,11 @@ impl eframe::App for App {
                     "A profile is being applied; the mixer change was not sent".into(),
                 ));
                 continue;
+            }
+            if let ClientCmd::StartHotkeyCapture(deadline) = &cmd {
+                s.begin_capture(*deadline);
+            } else if method == Method::CancelHotkeyCapture {
+                s.capture = None;
             }
             s.start(method);
             if self.cmd_tx.send(cmd).is_err() {
@@ -1078,8 +1147,9 @@ async fn session(
     let lost = loop {
         tokio::select! {
             cmd = cmd_rx.recv() => {
-                let Some(ClientCmd::Call(method, params, feedback)) = cmd else { break Ok(()) };
-                let done = command(stream, state, method, params, feedback).await;
+                let Some(cmd) = cmd else { break Ok(()) };
+                let method = cmd.method();
+                let done = command(stream, state, cmd).await;
                 state.lock().unwrap().finish(method);
                 if let Err(e) = done {
                     break Err(e);
@@ -1100,6 +1170,7 @@ async fn session(
                     break Err(e);
                 }
                 if events.is_finished() {
+                    state.lock().unwrap().capture = None;
                     events = tokio::spawn(subscribe(socket.to_path_buf(), state.clone()));
                 }
             }
@@ -1115,29 +1186,82 @@ async fn session(
 async fn command(
     stream: &mut UnixStream,
     state: &Arc<Mutex<ClientState>>,
-    method: Method,
-    params: serde_json::Value,
-    feedback: Feedback,
+    cmd: ClientCmd,
 ) -> Result<(), String> {
-    let resp = match call(stream, method, params).await {
-        Ok(resp) => resp,
-        Err(e) => {
-            if !read_only(method) {
-                state.lock().unwrap().notices.push((
-                    Tone::Error,
-                    format!(
-                        "{}: {e}. The change may not have been applied.",
-                        feedback.failed
-                    ),
-                ));
-            }
-            return Err(e);
-        }
-    };
     let why = |resp: IpcResponse| {
         resp.error
             .map_or_else(|| "no reason given".into(), |e| e.message)
     };
+    let (method, params, feedback) = match cmd {
+        ClientCmd::Call(method, params, feedback) => (method, params, feedback),
+        ClientCmd::StartHotkeyCapture(deadline) => {
+            {
+                let mut s = state.lock().unwrap();
+                let Some(pending) = s.capture.as_mut().filter(|c| c.deadline == deadline) else {
+                    return Ok(());
+                };
+                if Instant::now() >= deadline {
+                    s.capture = None;
+                    return Ok(());
+                }
+                // Events received while this request was queued are not ours.
+                pending.latest = None;
+            }
+            let feedback = Feedback::quiet("Couldn't start listening for keys");
+            let resp = send_call(
+                stream,
+                state,
+                Method::StartHotkeyCapture,
+                serde_json::Value::Null,
+                &feedback,
+            )
+            .await?;
+            let mut s = state.lock().unwrap();
+            if let Some(pending) = s.capture.as_mut().filter(|c| c.deadline == deadline) {
+                let started = resp
+                    .result
+                    .clone()
+                    .filter(|_| resp.ok)
+                    .and_then(|r| serde_json::from_value::<HotkeyCaptureState>(r).ok());
+                if let Some(start) = started.filter(|c| !c.done) {
+                    pending.session = Some(start.session);
+                    if pending
+                        .latest
+                        .as_ref()
+                        .is_some_and(|c| c.session > start.session)
+                    {
+                        s.capture = None;
+                    }
+                } else {
+                    s.capture = None;
+                    let msg = format!("{}: {}", feedback.failed, why(resp));
+                    s.notices.push((Tone::Error, msg));
+                }
+            }
+            return Ok(());
+        }
+        ClientCmd::PatchHotkeys(params, clear) => {
+            let feedback = Feedback::quiet("Couldn't change the hotkey");
+            let resp = send_call(stream, state, Method::PatchHotkeys, params, &feedback).await?;
+            if !resp.ok {
+                let msg = format!("{}: {}", feedback.failed, why(resp));
+                state.lock().unwrap().notices.push((Tone::Error, msg));
+                return fetch_hotkeys(stream, state).await;
+            }
+            let result = hotkeys_result(resp);
+            let accepted = result.is_ok();
+            state.lock().unwrap().set_hotkeys(result);
+            let Some(clear) = clear.filter(|_| accepted) else {
+                return Ok(());
+            };
+            (
+                Method::ClearRemap,
+                serde_json::to_value(clear).map_err(|e| e.to_string())?,
+                Feedback::quiet("Couldn't reset the key"),
+            )
+        }
+    };
+    let resp = send_call(stream, state, method, params, &feedback).await?;
     match method {
         // A refused patch: show why, then reload what the daemon has.
         Method::PatchMixer if !resp.ok => {
@@ -1158,12 +1282,7 @@ async fn command(
             state.lock().unwrap().set_net(net_result(resp));
             Ok(())
         }
-        Method::PatchHotkeys if !resp.ok => {
-            let msg = format!("{}: {}", feedback.failed, why(resp));
-            state.lock().unwrap().notices.push((Tone::Error, msg));
-            fetch_hotkeys(stream, state).await
-        }
-        Method::GetHotkeys | Method::PatchHotkeys => {
+        Method::GetHotkeys => {
             state.lock().unwrap().set_hotkeys(hotkeys_result(resp));
             Ok(())
         }
@@ -1174,29 +1293,6 @@ async fn command(
         }
         Method::GetVoice | Method::PatchVoice => {
             state.lock().unwrap().set_voice(voice_result(resp));
-            Ok(())
-        }
-        // The capture runs on: its progress comes as events. Refused, it
-        // ends at once so the page stops waiting.
-        Method::StartHotkeyCapture => {
-            let mut s = state.lock().unwrap();
-            let started = resp
-                .result
-                .clone()
-                .filter(|_| resp.ok)
-                .and_then(|r| serde_json::from_value::<HotkeyCaptureState>(r).ok());
-            match started {
-                Some(c) => s.set_capture(c),
-                None => {
-                    s.set_capture(HotkeyCaptureState {
-                        done: true,
-                        cancelled: true,
-                        ..Default::default()
-                    });
-                    let msg = format!("{}: {}", feedback.failed, why(resp));
-                    s.notices.push((Tone::Error, msg));
-                }
-            }
             Ok(())
         }
         Method::CancelHotkeyCapture | Method::VoiceControl => {
@@ -1239,6 +1335,26 @@ async fn command(
     }
 }
 
+async fn send_call(
+    stream: &mut UnixStream,
+    state: &Mutex<ClientState>,
+    method: Method,
+    params: serde_json::Value,
+    feedback: &Feedback,
+) -> Result<IpcResponse, String> {
+    call(stream, method, params).await.inspect_err(|e| {
+        if !read_only(method) {
+            state.lock().unwrap().notices.push((
+                Tone::Error,
+                format!(
+                    "{}: {e}. The change may not have been applied.",
+                    feedback.failed
+                ),
+            ));
+        }
+    })
+}
+
 /// The connection is gone: show `why`, and drop commands still queued (with
 /// one notice), so nothing clicked before the UI noticed runs when hakod is
 /// back. New commands are not queued while `error` is set.
@@ -1249,8 +1365,12 @@ fn go_offline(
 ) {
     let mut s = state.lock().unwrap();
     s.error = Some(why);
+    s.capture = None;
+    s.transcript = Transcript::default();
+    s.partial_rev += 1;
     let mut dropped = 0;
-    while let Ok(ClientCmd::Call(method, ..)) = cmd_rx.try_recv() {
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        let method = cmd.method();
         s.finish(method);
         dropped += usize::from(!read_only(method));
     }
@@ -1495,7 +1615,7 @@ async fn subscribe(socket: std::path::PathBuf, state: Arc<Mutex<ClientState>>) {
             }
             EventKind::HotkeyCapture => {
                 if let Ok(c) = serde_json::from_value::<HotkeyCaptureState>(ev.payload) {
-                    s.set_capture(c);
+                    s.capture_event(c);
                 }
                 continue;
             }
@@ -1507,7 +1627,7 @@ async fn subscribe(socket: std::path::PathBuf, state: Arc<Mutex<ClientState>>) {
             }
             EventKind::VoicePartial => {
                 if let Ok(p) = serde_json::from_value::<VoicePartial>(ev.payload) {
-                    s.partial = Some(p);
+                    s.transcript.partial(p);
                     s.partial_rev += 1;
                 }
                 continue;
@@ -1555,6 +1675,7 @@ async fn subscribe(socket: std::path::PathBuf, state: Arc<Mutex<ClientState>>) {
             | EventKind::VoicePartial => {}
         }
     }
+    state.lock().unwrap().capture = None;
 }
 
 /// Meter frames on their own connection, open only while the page shows
@@ -1631,6 +1752,131 @@ mod tests {
         assert_eq!(s.error.as_deref(), Some("gone"));
         assert_eq!(s.notices.0.len(), 1);
         assert!(s.notices.0[0].1.contains("2 queued"), "{:?}", s.notices.0);
+    }
+
+    #[tokio::test]
+    async fn captures_need_our_start_and_expire_on_disconnect_or_timeout() {
+        let state = Arc::new(Mutex::new(ClientState::default()));
+        let (mut ui, mut daemon) = UnixStream::pair().unwrap();
+        let deadline = Instant::now() + CAPTURE_LIMIT;
+        state.lock().unwrap().begin_capture(deadline);
+        let done = HotkeyCaptureState {
+            chord: vec![hako_core::remap::EvdevKey(30)],
+            done: true,
+            ..Default::default()
+        };
+        state
+            .lock()
+            .unwrap()
+            .capture_event(HotkeyCaptureState::default());
+        let answer = async {
+            let req = read_json_frame(&mut daemon).await.unwrap();
+            assert_eq!(req["method"], "StartHotkeyCapture");
+            {
+                let mut s = state.lock().unwrap();
+                s.capture_event(done.clone());
+                assert!(s.capture.as_ref().unwrap().latest.is_none());
+                s.capture_event(HotkeyCaptureState::default());
+                s.capture_event(done.clone());
+                assert!(
+                    !s.poll_capture().unwrap().done,
+                    "still waiting for the reply"
+                );
+            }
+            let reply = IpcResponse::ok(req["id"].clone(), HotkeyCaptureState::default());
+            write_json_frame(&mut daemon, &reply).await.unwrap();
+        };
+        let cmd = ClientCmd::StartHotkeyCapture(deadline);
+        let (result, ()) = tokio::join!(command(&mut ui, &state, cmd), answer);
+        result.unwrap();
+        {
+            let mut s = state.lock().unwrap();
+            assert_eq!(s.poll_capture(), Some(done.clone()));
+            assert!(s.poll_capture().is_none());
+            s.begin_capture(Instant::now());
+            s.capture_event(HotkeyCaptureState::default());
+            s.capture_event(done.clone());
+            assert!(s.poll_capture().is_none());
+            s.begin_capture(deadline);
+            s.capture_event(HotkeyCaptureState::default());
+        }
+        let (_, mut rx) = mpsc::unbounded_channel();
+        go_offline(&state, &mut rx, "gone".into());
+        let mut s = state.lock().unwrap();
+        s.error = None;
+        s.capture_event(HotkeyCaptureState::default());
+        s.capture_event(done);
+        assert!(s.poll_capture().is_none());
+    }
+
+    #[test]
+    fn detect_ignores_chords_from_another_capture_even_without_a_start_event() {
+        let mut state = ClientState::default();
+        state.begin_capture(Instant::now() + CAPTURE_LIMIT);
+        state.capture.as_mut().unwrap().session = Some(2);
+        let done = |session| HotkeyCaptureState {
+            session,
+            done: true,
+            ..Default::default()
+        };
+        state.capture_event(done(1));
+        assert!(!state.poll_capture().unwrap().done);
+        state.capture_event(done(3));
+        assert!(state.poll_capture().is_none());
+    }
+
+    #[tokio::test]
+    async fn replacing_a_remap_waits_for_the_hotkey_ack() {
+        for accepted in [false, true] {
+            let (mut ui, mut daemon) = UnixStream::pair().unwrap();
+            let state = Arc::new(Mutex::new(ClientState::default()));
+            let clear = ClearRemapParams {
+                device_id: hako_core::DeviceId {
+                    vendor_id: 1,
+                    product_id: 2,
+                    instance: "keyboard".into(),
+                },
+                source: hako_core::remap::EvdevKey(30),
+            };
+            let cmd = ClientCmd::PatchHotkeys(serde_json::json!({"ops": []}), Some(clear.clone()));
+            let answer = async {
+                let req = read_json_frame(&mut daemon).await.unwrap();
+                assert_eq!(req["method"], "PatchHotkeys");
+                let resp = if accepted {
+                    IpcResponse::ok(req["id"].clone(), HotkeysState::default())
+                } else {
+                    IpcResponse::err(req["id"].clone(), "failed", "write failed")
+                };
+                write_json_frame(&mut daemon, &resp).await.unwrap();
+                let req = read_json_frame(&mut daemon).await.unwrap();
+                if accepted {
+                    assert_eq!(req["method"], "ClearRemap");
+                    assert_eq!(req["params"], serde_json::json!(clear));
+                    write_json_frame(&mut daemon, &IpcResponse::ok(req["id"].clone(), ()))
+                        .await
+                        .unwrap();
+                    let refresh = read_json_frame(&mut daemon).await.unwrap();
+                    assert_eq!(refresh["method"], "GetState");
+                    let hub = serde_json::json!({
+                        "health": {"version": "test", "uptime_secs": 0, "adapter_count": 0},
+                        "profiles": [], "devices": [], "audio": hako_core::device::AudioSummary::default(),
+                    });
+                    write_json_frame(&mut daemon, &IpcResponse::ok(refresh["id"].clone(), hub))
+                        .await
+                        .unwrap();
+                } else {
+                    assert_eq!(req["method"], "GetHotkeys");
+                    write_json_frame(
+                        &mut daemon,
+                        &IpcResponse::ok(req["id"].clone(), HotkeysState::default()),
+                    )
+                    .await
+                    .unwrap();
+                }
+            };
+            let (sent, ()) = tokio::join!(command(&mut ui, &state, cmd), answer);
+            sent.unwrap();
+        }
     }
 
     #[tokio::test]

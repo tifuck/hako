@@ -10,7 +10,7 @@ use hako_core::hotkey::HotkeyOp;
 use hako_core::ipc::{AppSettings, MeterTargetSpec};
 use hako_core::mixer::MixerOp;
 use hako_core::net::NetOp;
-use hako_core::remap::{CaptureRole, DeviceRemaps, EvdevKey, RemapBinding};
+use hako_core::remap::{CaptureRole, ClearRemapParams, DeviceRemaps, EvdevKey, RemapBinding};
 use hako_core::voice::{VoiceControlParams, VoiceOp};
 use hako_core::DeviceId;
 
@@ -100,7 +100,11 @@ pub enum UiCommand {
     /// Reload the hotkeys (`HakoAppUi::hotkeys` gets the answer).
     GetHotkeys,
     /// Hotkey edits, applied in order, all or nothing.
-    PatchHotkeys(Vec<HotkeyOp>),
+    PatchHotkeys {
+        ops: Vec<HotkeyOp>,
+        /// Reset this key only after the daemon accepts the patch.
+        clear_remap: Option<ClearRemapParams>,
+    },
     /// Record a chord from any keyboard or mouse (`HotkeyCapture` events).
     StartHotkeyCapture,
     CancelHotkeyCapture,
@@ -339,21 +343,13 @@ impl HakoAppUi {
         let draft = &mut self.profile_draft;
         let delete = &mut self.profile_delete;
         let popup_id = egui::Id::new("profile_popup");
-        let open = ui.memory(|m| m.is_popup_open(popup_id));
+        let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
         let resp = ui
             .add_enabled_ui(st.is_some(), |ui| {
                 widgets::dropdown_button(ui, &label, MODIFIED, PROFILE_MENU_W, open)
             })
             .inner;
-        if resp.clicked() {
-            ui.memory_mut(|m| m.toggle_popup(popup_id));
-        }
-        egui::popup::popup_below_widget(
-            ui,
-            popup_id,
-            &resp,
-            egui::PopupCloseBehavior::CloseOnClickOutside,
-            |ui| {
+        egui::Popup::from_toggle_button_response(&resp).id(popup_id).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 // Exactly as wide as the button it drops from.
                 let inner = PROFILE_MENU_W - ui.spacing().menu_margin.sum().x;
                 ui.set_width(inner);
@@ -379,13 +375,13 @@ impl HakoAppUi {
                             .inner;
                         if apply.clicked() {
                             out.push(UiCommand::ApplyProfile(p.clone()));
-                            ui.memory_mut(|m| m.close_popup());
+                            ui.close();
                         }
                         let tip = format!("Delete {p}");
                         if widgets::icon_button(ui, x_w, &tip, true, widgets::icon_close).clicked()
                         {
                             *delete = Some(p.clone());
-                            ui.memory_mut(|m| m.close_popup());
+                            ui.close();
                         }
                     });
                 }
@@ -397,7 +393,7 @@ impl HakoAppUi {
                         .clicked()
                     {
                         out.push(UiCommand::SaveProfile(c.clone()));
-                        ui.memory_mut(|m| m.close_popup());
+                        ui.close();
                     }
                 }
                 let duplicate = ui
@@ -419,7 +415,7 @@ impl HakoAppUi {
                         if valid && (save || enter) {
                             out.push(UiCommand::SaveProfile(draft.trim().to_string()));
                             draft.clear();
-                            ui.memory_mut(|m| m.close_popup());
+                            ui.close();
                         }
                         duplicate
                     })

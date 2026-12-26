@@ -310,7 +310,8 @@ impl KeyboardAdapter {
         paired: u16,
         paths: ConfigPaths,
     ) -> Result<Self> {
-        let (t, path) = Transport::open(receiver, p::OMNI_IFACE, p::OMNI_KEYBOARD_REPORT)?;
+        let (mut t, path) = Transport::open(receiver, p::OMNI_IFACE, p::OMNI_KEYBOARD_REPORT)?;
+        t.paired = Some(paired);
         Self::with(spec, paired, t, path, paths)
     }
 
@@ -372,6 +373,7 @@ impl KeyboardAdapter {
     }
 
     fn apply(&mut self) -> Result<()> {
+        super::check_omni(&mut self.t)?;
         let effect = effect_of(&self.settings);
         let speed = match get_setting(&self.settings, SettingKey::Speed).and_then(|v| v.as_str()) {
             Some("slow") => self.spec.speed[0],
@@ -393,6 +395,7 @@ impl KeyboardAdapter {
     }
 
     fn store(&mut self) -> Result<()> {
+        super::check_omni(&mut self.t)?;
         store_lighting(self.t.as_mut().context("device closed")?)
     }
 
@@ -483,12 +486,15 @@ impl DeviceAdapter for KeyboardAdapter {
     }
 
     fn tick(&mut self) -> Result<()> {
-        let due = self.last_poll.elapsed() >= BATTERY_POLL;
-        if due && self.battery.is_some() {
+        if self.t.is_none() || self.last_poll.elapsed() < BATTERY_POLL {
+            return Ok(());
+        }
+        super::check_omni(&mut self.t)?;
+        self.last_poll = Instant::now();
+        if self.battery.is_some() {
             self.poll_battery();
         }
-        if due && self.restore_pending && self.reachable {
-            self.last_poll = Instant::now();
+        if self.restore_pending && self.reachable {
             self.restore();
         }
         Ok(())

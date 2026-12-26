@@ -104,7 +104,8 @@ impl MouseAdapter {
         paired: u16,
         paths: ConfigPaths,
     ) -> Result<Self> {
-        let (t, path) = Transport::open(receiver, p::OMNI_IFACE, p::OMNI_MOUSE_REPORT)?;
+        let (mut t, path) = Transport::open(receiver, p::OMNI_IFACE, p::OMNI_MOUSE_REPORT)?;
+        t.paired = Some(paired);
         Self::with(spec, paired, t, path, paths)
     }
 
@@ -212,6 +213,7 @@ impl MouseAdapter {
 
     /// Check the active profile against the user's settings, then `50 03`.
     fn store(&mut self) -> Result<()> {
+        super::check_omni(&mut self.t)?;
         let spec = self.spec;
         let expected = self.settings.clone();
         store_profile(spec, self.t()?, &expected)
@@ -311,6 +313,9 @@ impl MouseAdapter {
     }
 
     fn apply(&mut self, key: SettingKey) -> Result<()> {
+        if !is_lighting(key) {
+            super::check_omni(&mut self.t)?;
+        }
         let spec = self.spec;
         let value = get_setting(&self.settings, key).cloned();
         let int = value.as_ref().and_then(|v| v.as_int());
@@ -422,6 +427,7 @@ impl MouseAdapter {
     }
 
     fn write_lighting(&mut self) -> Result<()> {
+        super::check_omni(&mut self.t)?;
         let spec = self.spec;
         let effect = effect_of(&self.settings);
         let pct = int_of(&self.settings, SettingKey::Brightness, 100) as u8;
@@ -758,14 +764,19 @@ impl DeviceAdapter for MouseAdapter {
     }
 
     fn tick(&mut self) -> Result<()> {
+        if self.t.is_none() {
+            return Ok(());
+        }
         self.read_events();
-        if self.spec.battery != Battery::None {
-            let every = if self.online {
-                BATTERY_POLL
-            } else {
-                RELINK_POLL
-            };
-            if self.last_poll.elapsed() >= every {
+        let every = if self.online {
+            BATTERY_POLL
+        } else {
+            RELINK_POLL
+        };
+        if self.last_poll.elapsed() >= every {
+            super::check_omni(&mut self.t)?;
+            self.last_poll = Instant::now();
+            if self.spec.battery != Battery::None {
                 let was_online = self.online;
                 if let Err(e) = self.poll_battery() {
                     self.last_error = Some(format!("mouse not reachable: {e}"));
@@ -777,6 +788,7 @@ impl DeviceAdapter for MouseAdapter {
             }
         }
         if self.online && self.last_stage_poll.elapsed() >= STAGE_POLL {
+            super::check_omni(&mut self.t)?;
             if let Err(e) = self.poll_stage() {
                 self.last_error = Some(format!("DPI stage: {e:#}"));
             }

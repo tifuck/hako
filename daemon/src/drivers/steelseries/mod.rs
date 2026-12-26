@@ -66,6 +66,14 @@ fn request(
 ) -> anyhow::Result<Option<Vec<u8>>> {
     dev.drain(Duration::ZERO);
     dev.write(req)?;
+    wait_for_reply(|buf, left| dev.read_timeout(buf, left), accept, timeout)
+}
+
+fn wait_for_reply(
+    mut read: impl FnMut(&mut [u8], Duration) -> anyhow::Result<usize>,
+    accept: impl Fn(&[u8]) -> bool,
+    timeout: Duration,
+) -> anyhow::Result<Option<Vec<u8>>> {
     let deadline = Instant::now() + timeout;
     let mut buf = [0u8; 64];
     loop {
@@ -74,8 +82,11 @@ fn request(
         if left.is_zero() {
             return Ok(None);
         }
-        let Ok(n) = dev.read_timeout(&mut buf, left) else {
-            return Ok(None);
+        let n = match read(&mut buf, left) {
+            Ok(n) => n,
+            // `read_timeout` reports only a timeout as a plain message.
+            Err(e) if e.is::<std::io::Error>() => return Err(e),
+            Err(_) => return Ok(None),
         };
         if accept(&buf[..n]) {
             return Ok(Some(buf[..n].to_vec()));
@@ -94,6 +105,16 @@ fn int(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_reads_are_not_timeouts() {
+        let timeout = Duration::from_secs(1);
+        let gone = |_: &mut [u8], _| Err(std::io::Error::from_raw_os_error(libc::EIO).into());
+        let err = wait_for_reply(gone, |_| true, timeout).unwrap_err();
+        assert!(err.is::<std::io::Error>());
+        let silent = |_: &mut [u8], _| anyhow::bail!("hid read timeout");
+        assert_eq!(wait_for_reply(silent, |_| true, timeout).unwrap(), None);
+    }
 
     #[test]
     fn request_ends_at_its_deadline_under_a_report_flood() {

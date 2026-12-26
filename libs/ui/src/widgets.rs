@@ -912,7 +912,7 @@ pub fn dropdown(
         .width(width)
         .selected_text(selected)
         .truncate()
-        .icon(|ui, rect, _, open, _| {
+        .icon(|ui, rect, _, open| {
             let r = Rect::from_center_size(rect.center(), vec2(9.0, 6.0));
             let c = if open { pal().text } else { pal().text_muted };
             icon_chevron(ui.painter(), r, c, !open);

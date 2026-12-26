@@ -504,15 +504,10 @@ fn color_row(
         let resp = resp
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text("Custom color");
-        if resp.clicked() {
-            ui.memory_mut(|m| m.toggle_popup(popup));
-        }
-        egui::popup::popup_below_widget(
-            ui,
-            popup,
-            &resp,
-            egui::PopupCloseBehavior::CloseOnClickOutside,
-            |ui| {
+        egui::Popup::from_toggle_button_response(&resp)
+            .id(popup)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
                 let mut c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
                 if egui::color_picker::color_picker_color32(
                     ui,
@@ -522,8 +517,7 @@ fn color_row(
                     rgb = [c.r(), c.g(), c.b()];
                     ui.ctx().data_mut(|m| m.insert_temp(draft_id, rgb));
                 }
-            },
-        );
+            });
         if ui.input(|i| !i.pointer.any_down()) && rgb != [server.r(), server.g(), server.b()] {
             commit = Some(rgb);
         }

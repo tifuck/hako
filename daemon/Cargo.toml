@@ -25,4 +25,4 @@ xkbcommon = { version = "0.9", default-features = false }
 # Voice fix-up: one backspace per grapheme.
 unicode-segmentation = "1.13"
 # LAN audio: Noise_XX_25519_ChaChaPoly_BLAKE2s (pure Rust).
-snow = { version = "0.10", default-features = false, features = ["std", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
+snow = { version = "0.10.3", default-features = false, features = ["std", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }

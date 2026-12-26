@@ -42,7 +42,7 @@ use hako_core::catalog::{SettingKey, SettingMeta, SettingOption, SettingValue, S
 use hako_core::config::{get_setting, merge_setting, ConfigPaths};
 use hako_core::device::{BatteryState, DeviceId, DeviceKind, DeviceSnapshot};
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::info;
 
 const ROCCAT: u16 = 0x1e7d;
 const TURTLE_BEACH: u16 = 0x10f5;
@@ -285,11 +285,15 @@ impl Adapter {
         info!("{} open", spec.name);
         // Extra controls (the Elo 7.1 Air's auto-off, stored where is unknown)
         // are only sent for a user change, never again on open.
-        let mut result = Ok(());
-        if get_setting(&a.settings, SettingKey::Effect).is_some() {
-            result = a.apply_lighting();
+        use SettingKey::{Brightness, ColorB, ColorG, ColorR, Effect};
+        if get_setting(&a.settings, Effect).is_some()
+            || (a.effect() == "static"
+                && [Brightness, ColorR, ColorG, ColorB]
+                    .iter()
+                    .any(|&k| get_setting(&a.settings, k).is_some()))
+        {
+            a.last_error = a.apply_lighting().err().map(|e| e.to_string());
         }
-        a.last_error = result.err().map(|e| e.to_string());
         Ok(vec![Box::new(a)])
     }
 
@@ -416,11 +420,7 @@ impl DeviceAdapter for Adapter {
     }
 
     fn shutdown(&mut self) {
-        if let Some(mut l) = self.lights.take() {
-            if let Err(e) = l.release() {
-                warn!("{}: hand lighting back: {e:#}", self.name);
-            }
-        }
+        self.lights = None;
     }
 }
 
@@ -579,6 +579,9 @@ mod tests {
             self.0.lock().unwrap().push(effect.into());
             Ok(())
         }
+        fn release(&mut self) -> Result<()> {
+            panic!("shutdown must not reset lighting")
+        }
         fn extra_controls(&self) -> Vec<SettingMeta> {
             vec![SettingMeta::slider(
                 SettingKey::PmShutdown,
@@ -645,6 +648,24 @@ mod tests {
             SettingValue::Int(20)
         );
         assert_eq!(*log.lock().unwrap(), ["static".to_string(), sent]);
+        opened[0].shutdown();
+        assert!(!opened[0].snapshot().connected);
+
+        saved.remove(SettingKey::Effect.as_str());
+        merge_setting(&mut saved, SettingKey::ColorG, SettingValue::Int(50));
+        hako_core::config::save_device_settings(&ctx.paths, spec.vid, spec.pids[0], &saved)
+            .unwrap();
+        log.lock().unwrap().clear();
+        Adapter::open(
+            spec,
+            DeviceKind::Headset,
+            spec.pids[0],
+            "t".into(),
+            Box::new(Extra(log.clone())),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(*log.lock().unwrap(), ["static"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

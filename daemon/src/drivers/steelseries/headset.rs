@@ -890,11 +890,7 @@ pub(super) fn open(
     ctx: &DriverCtx,
 ) -> Opened {
     Ok(vec![Box::new(HeadsetAdapter::try_open(
-        pid,
-        name,
-        spec,
-        ctx.paths.clone(),
-        ctx.audio.clone(),
+        pid, name, spec, ctx,
     )?)])
 }
 
@@ -931,12 +927,11 @@ impl HeadsetAdapter {
         pid: u16,
         name: &'static str,
         spec: &'static HeadsetSpec,
-        paths: ConfigPaths,
-        audio: Arc<AudioService>,
+        ctx: &DriverCtx,
     ) -> Result<Self> {
         let info = find_hidraw(VID, pid, Some(spec.interface))?;
         let dev = HidrawDevice::open(&info.path)?;
-        let mut settings = hako_core::config::load_device_settings(&paths, VID, pid)?;
+        let mut settings = hako_core::config::load_device_settings(&ctx.paths, VID, pid)?;
         crate::drivers::sanitize_saved(&mut settings, &controls(spec));
         let batteries = match spec.family {
             Family::GameBuds => vec![battery("Left"), battery("Right")],
@@ -961,12 +956,14 @@ impl HeadsetAdapter {
             last_chatmix_try: Instant::now(),
             failures: 0,
             misses: 0,
-            paths,
-            audio,
+            paths: ctx.paths.clone(),
+            audio: ctx.audio.clone(),
         };
         if let ChatMix::Host(sinks) = spec.chatmix {
-            // A (re)connected headset ends a kill-switch reset.
-            a.audio.resume_chatmix();
+            // Only a physical reconnect ends a kill-switch reset.
+            if !ctx.reopen {
+                a.audio.resume_chatmix();
+            }
             if let Err(e) = a.audio.ensure_chatmix(sinks) {
                 warn!("{name} chatmix: {e}");
             }

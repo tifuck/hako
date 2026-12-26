@@ -16,7 +16,7 @@ use hako_core::hotkey::{
     HotkeysState, PassThrough, HOLD_MS_RANGE, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTSHIFT,
     KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT, LATCH_MS_RANGE,
 };
-use hako_core::remap::EvdevKey;
+use hako_core::remap::{ClearRemapParams, EvdevKey};
 
 /// The hotkeys as the pages show them.
 #[derive(Default)]
@@ -106,6 +106,16 @@ impl HotkeysUi {
     /// Checks `ops` against the local file and sends them; a refused edit is
     /// kept to be shown at binding `id`. Returns whether it was sent.
     pub(crate) fn send(&mut self, id: &str, ops: Vec<HotkeyOp>, out: &mut Vec<UiCommand>) -> bool {
+        self.send_with_clear(id, ops, None, out)
+    }
+
+    pub(crate) fn send_with_clear(
+        &mut self,
+        id: &str,
+        ops: Vec<HotkeyOp>,
+        clear_remap: Option<ClearRemapParams>,
+        out: &mut Vec<UiCommand>,
+    ) -> bool {
         let Some(file) = self.file() else {
             return false;
         };
@@ -115,24 +125,13 @@ impl HotkeysUi {
                     s.file = next;
                 }
                 self.refused = None;
-                out.push(UiCommand::PatchHotkeys(ops));
+                out.push(UiCommand::PatchHotkeys { ops, clear_remap });
                 true
             }
             Err(e) => {
                 self.refused = Some((id.to_string(), e));
                 false
             }
-        }
-    }
-
-    /// A slider being dragged: the local copy follows, the release is sent.
-    fn preview(&mut self, b: HotkeyBinding) {
-        if let Some(slot) = self
-            .state
-            .as_mut()
-            .and_then(|s| s.file.bindings.iter_mut().find(|x| x.id == b.id))
-        {
-            *slot = b;
         }
     }
 
@@ -171,10 +170,15 @@ impl HotkeysUi {
         capture_caps(ui, self.capture.as_ref());
     }
 
-    pub(crate) fn cancel_detect(&mut self, out: &mut Vec<UiCommand>) {
+    /// The capture ended without an answer (connection lost or timed out).
+    pub fn invalidate_capture(&mut self) {
         self.detecting = None;
         self.chord_for = None;
         self.capture = None;
+    }
+
+    pub(crate) fn cancel_detect(&mut self, out: &mut Vec<UiCommand>) {
+        self.invalidate_capture();
         out.push(UiCommand::CancelHotkeyCapture);
     }
 
@@ -195,6 +199,15 @@ impl HotkeysUi {
             return;
         };
         if c.cancelled || c.chord.is_empty() {
+            return;
+        }
+        // New bindings start with no chord. For an edit, the original must
+        // still be there, unchanged, even if sync is deferred during a drag.
+        let before = (!b.keys.is_empty()).then_some(&b);
+        let changed = |s: &HotkeysState| {
+            s.load_error.is_some() || s.file.bindings.iter().find(|x| x.id == b.id) != before
+        };
+        if self.state.as_ref().is_none_or(changed) || self.remote.as_ref().is_some_and(changed) {
             return;
         }
         b.keys = c.chord;
@@ -522,7 +535,7 @@ fn capture_caps(ui: &mut Ui, c: Option<&HotkeyCaptureState>) {
 
 fn options(
     ui: &mut Ui,
-    hk: &mut HotkeysUi,
+    hk: &HotkeysUi,
     b: &HotkeyBinding,
     next: &mut HotkeyBinding,
     here: Option<(u16, u16, &str)>,
@@ -564,17 +577,12 @@ fn options(
         };
         if let Some((label, hint, range, ms)) = timing {
             let (ms, commit) = ms_row(ui, label, hint, ms, range);
-            let mut edited = b.clone();
-            if b.mode == HotkeyMode::Smart {
-                edited.latch_ms = ms;
-            } else {
-                edited.min_hold_ms = ms;
-            }
             if commit {
-                next.latch_ms = edited.latch_ms;
-                next.min_hold_ms = edited.min_hold_ms;
-            } else if edited != *b {
-                hk.preview(edited);
+                if b.mode == HotkeyMode::Smart {
+                    next.latch_ms = ms;
+                } else {
+                    next.min_hold_ms = ms;
+                }
             }
         }
     }
@@ -678,7 +686,11 @@ fn block_warning(ui: &mut Ui, b: &HotkeyBinding) {
 
 /// Milliseconds slider; returns the value and whether it is final.
 fn ms_row(ui: &mut Ui, label: &str, hint: &str, ms: u32, (lo, hi): (u32, u32)) -> (u32, bool) {
-    let mut v = ms.clamp(lo, hi) as f32;
+    // Keep drag previews separate from the binding compared on release.
+    let id = ui.id().with(("timing", label));
+    let mut v = ui
+        .data_mut(|m| m.remove_temp::<f32>(id))
+        .unwrap_or(ms.clamp(lo, hi) as f32);
     let mut commit = false;
     widgets::row(ui, label, Some(hint), |ui| {
         widgets::readout(ui, format!("{} ms", v.round()), theme::VALUE_W);
@@ -690,6 +702,9 @@ fn ms_row(ui: &mut Ui, label: &str, hint: &str, ms: u32, (lo, hi): (u32, u32)) -
             theme::SLIDER_W,
         );
         widgets::knob(ui, &resp, widgets::fraction(v, lo as f32, hi as f32, false));
+        if resp.dragged() {
+            ui.data_mut(|m| m.insert_temp(id, v));
+        }
         commit = resp.drag_stopped() || (resp.changed() && !resp.dragged());
     });
     (v.round() as u32, commit)

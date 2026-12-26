@@ -190,15 +190,15 @@ function readDisk() {
 }
 
 function readSysfsGpu(devicePath) {
-    const percent = Number(tryReadText(`${devicePath}/gpu_busy_percent`));
-    if (!Number.isFinite(percent))
+    const percent = clampPercent(tryReadText(`${devicePath}/gpu_busy_percent`));
+    if (percent === null)
         return null;
-    const used = Number(tryReadText(`${devicePath}/mem_info_vram_used`));
-    const total = Number(tryReadText(`${devicePath}/mem_info_vram_total`));
+    const used = Number(tryReadText(`${devicePath}/mem_info_vram_used`) || NaN);
+    const total = Number(tryReadText(`${devicePath}/mem_info_vram_total`) || NaN);
     const vendor = tryReadText(`${devicePath}/vendor`);
     const names = {'0x1002': 'AMD GPU', '0x8086': 'Intel GPU', [PCI_VENDOR_NVIDIA]: 'NVIDIA GPU'};
     return {
-        percent: Math.min(100, Math.max(0, percent)),
+        percent,
         name: tryReadText(`${devicePath}/label`) || names[vendor] || 'GPU',
         memoryUsedBytes: Number.isFinite(used) ? used : null,
         memoryTotalBytes: Number.isFinite(total) ? total : null,

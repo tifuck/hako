@@ -1,6 +1,7 @@
 //! Headless render tests: every page and tab must lay out without panicking.
 
 use super::*;
+use egui_kittest::kittest::NodeT;
 use hako_core::catalog::{SettingOption, SettingsMap};
 use hako_core::device::{AudioSummary, BatteryState, DaemonHealth};
 use hako_core::ipc::{AuxEffect, AuxEffectKind};
@@ -1349,6 +1350,7 @@ fn fractional_slider_commits_exact_grid_values() {
     h.run_steps(2);
     let slider = h
         .get_by_role(egui::accesskit::Role::Slider)
+        .accesskit_node()
         .bounding_box()
         .expect("a slider");
     // A click at the left end of the track picks the minimum.
@@ -2115,11 +2117,11 @@ fn removing_a_strip_asks_first() {
 fn a_strip_is_renamed_from_its_drawer_title() {
     let type_name = |h: &mut Driven, end: egui::Key| {
         click(h, "Rename");
-        h.press_key_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
         h.run_steps(2);
         h.input_mut().events.push(egui::Event::Text("Desk".into()));
         h.run_steps(2);
-        h.press_key(end);
+        h.key_press(end);
         h.run_steps(4);
     };
     let mut h = drawer(mixer::Strip::Input("line-in".into()));
@@ -2183,7 +2185,7 @@ fn double_clicking_a_mix_balance_resets_it() {
     let slider = h
         .get_all_by_role(egui::accesskit::Role::Slider)
         .nth(1)
-        .and_then(|n| n.bounding_box())
+        .and_then(|n| n.accesskit_node().bounding_box())
         .expect("two mix balance sliders");
     let at = egui::pos2(
         (slider.x0 + (slider.x1 - slider.x0) * 0.25) as f32,
@@ -2225,13 +2227,17 @@ fn the_add_dialog_stops_at_the_source_limit() {
     app.mixer.open_add_dialog(false, true);
     let mut h = drive(app);
     for n in 1..=MAX_SOURCES + 1 {
-        click(&mut h, &format!("App {n}"));
+        let label = format!("App {n}");
+        h.get_by_label(&label).scroll_to_me();
+        h.run_steps(4);
+        click(&mut h, &label);
     }
     assert!(h
         .get_by_label(&format!("App {}", MAX_SOURCES + 1))
+        .accesskit_node()
         .is_disabled());
     h.get_all_by_label("Add input")
-        .find(|n| n.role() == egui::accesskit::Role::Button)
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Button)
         .expect("Create button")
         .click();
     h.run_steps(4);
@@ -2288,6 +2294,39 @@ fn record_adopts_only_the_new_take() {
     assert!(shown(&h, "Unsaved changes"));
 }
 
+#[test]
+fn a_macro_stays_dirty_until_the_daemon_reports_the_saved_steps() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = record_harness();
+    click(&mut h, "     Record");
+    sent(&mut h);
+    set_record(&mut h, Some(CaptureRole::Record), Vec::new());
+    set_record(&mut h, None, steps(&[17]));
+    h.get_by_label("Save macro").scroll_to_me();
+    h.run_steps(4);
+    click(&mut h, "Save macro");
+    let commands = sent(&mut h);
+    let [UiCommand::SetRemap { binding, .. }] = commands.as_slice() else {
+        panic!("expected a save, got {commands:?}");
+    };
+    let saved = binding.clone();
+    assert!(shown(&h, "Unsaved changes"));
+    // The old snapshot after a failed save must still allow a retry.
+    click(&mut h, "Save macro");
+    assert!(
+        matches!(sent(&mut h).as_slice(), [UiCommand::SetRemap { binding, .. }] if binding == &saved)
+    );
+    let remaps = &mut h.state_mut().0.state.as_mut().unwrap().remaps[0];
+    let slot = remaps
+        .bindings
+        .iter_mut()
+        .find(|b| b.source == saved.source)
+        .unwrap();
+    *slot = saved;
+    h.run_steps(4);
+    assert!(!shown(&h, "Unsaved changes"));
+}
+
 /// A recorded take the daemon would refuse (BTN_MISC can't be emitted) is not
 /// shown as saved: nothing is sent, the changes stay unsaved, and why is shown.
 #[test]
@@ -2323,13 +2362,12 @@ fn save_as_never_replaces_a_listed_profile() {
         show_settings: true,
         ..Default::default()
     });
-    h.ctx
-        .memory_mut(|m| m.open_popup(egui::Id::new("profile_popup")));
+    egui::Popup::open_id(&h.ctx, egui::Id::new("profile_popup"));
     h.run_steps(3);
-    assert!(h.get_by_label("Save as").is_disabled());
+    assert!(h.get_by_label("Save as").accesskit_node().is_disabled());
     h.get_by_role(egui::accesskit::Role::TextInput).click();
     h.run_steps(2);
-    h.press_key(egui::Key::Enter);
+    h.key_press(egui::Key::Enter);
     h.run_steps(3);
     assert!(sent(&mut h).is_empty());
     assert_eq!(h.state().0.profile_draft, " Night ");
@@ -2352,8 +2390,7 @@ fn the_profile_menu_updates_and_deletes_with_confirmation() {
         ..Default::default()
     });
     let open = |h: &mut Driven| {
-        h.ctx
-            .memory_mut(|m| m.open_popup(egui::Id::new("profile_popup")));
+        egui::Popup::open_id(&h.ctx, egui::Id::new("profile_popup"));
         h.run_steps(3);
     };
     open(&mut h);
@@ -2575,7 +2612,11 @@ fn snapshot_readme() {
                 edit.click();
                 h.run_steps(12);
             }
-            let title = h.get_by_label("Processing chain").bounding_box().unwrap();
+            let title = h
+                .get_by_label("Processing chain")
+                .accesskit_node()
+                .bounding_box()
+                .unwrap();
             top.set(title.y0 as u32 - 34);
         },
     );
@@ -2726,6 +2767,7 @@ fn sample_voice() -> hako_core::voice::VoiceState {
     VoiceState {
         file,
         engine: EngineStatus::Idle,
+        active_session: None,
         loaded: Some(ModelCaps {
             backend: "CPU".into(),
             ..Default::default()
@@ -2789,6 +2831,55 @@ fn voice_app(voice: Option<hako_core::voice::VoiceState>) -> HakoAppUi {
     app.hotkeys
         .receive(hako_core::hotkey::HotkeysState::default());
     app
+}
+
+#[test]
+fn delayed_finals_are_not_the_first_partial_of_a_new_session() {
+    use hako_core::voice::{EngineStatus, VoicePartial};
+    let mut rec = sample_voice();
+    rec.engine = EngineStatus::Recording;
+    rec.active_session = Some(2);
+    let mut app = voice_app(Some(rec));
+    app.voice.partial(VoicePartial {
+        session: 1,
+        committed: "previous final".into(),
+        ..Default::default()
+    });
+    let h = drive(app);
+    assert!(shown(&h, "Listening…"));
+    assert!(!shown(&h, "previous final"));
+}
+
+#[test]
+fn new_recordings_do_not_show_the_previous_transcript() {
+    use hako_core::voice::{EngineStatus, VoicePartial};
+    let mut rec = sample_voice();
+    rec.engine = EngineStatus::Recording;
+    let mut app = voice_app(Some(rec.clone()));
+    let old = VoicePartial {
+        session: 1,
+        committed: "old words".into(),
+        ..Default::default()
+    };
+    app.voice.partial(old.clone());
+    let mut h = drive(app);
+    assert!(shown(&h, "old words"));
+    let mut ending = rec.clone();
+    ending.engine = EngineStatus::Transcribing;
+    h.state_mut().0.voice.receive(ending);
+    h.run_steps(2);
+    assert!(shown(&h, "old words"));
+    h.state_mut().0.voice.receive(rec);
+    h.state_mut().0.voice.partial(old);
+    h.run_steps(2);
+    assert!(shown(&h, "Listening…"));
+    h.state_mut().0.voice.partial(VoicePartial {
+        session: 2,
+        committed: "new words".into(),
+        ..Default::default()
+    });
+    h.run_steps(2);
+    assert!(shown(&h, "new words"));
 }
 
 #[test]
@@ -3015,6 +3106,110 @@ fn catalog_filters_and_sorts() {
 }
 
 #[test]
+fn hotkey_timing_drags_commit_once_on_release() {
+    use egui_kittest::kittest::Queryable;
+    use hako_core::hotkey::*;
+    for mode in [HotkeyMode::Smart, HotkeyMode::Hold] {
+        let mut state = HotkeysState::default();
+        state.file.bindings[0].mode = mode;
+        let mut hk = hotkeys::HotkeysUi::default();
+        hk.receive(state);
+        hk.sync(false);
+        let mut out = Vec::new();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([800.0, 700.0])
+            .build_ui(|ui| {
+                let binding = hk.file().unwrap().bindings[0].clone();
+                hotkeys::editor(ui, &mut hk, &binding, Some((1, 1, "Test")), &[], &mut out);
+            });
+        h.run_steps(4);
+        let slider = h
+            .get_by_role(egui::accesskit::Role::Slider)
+            .accesskit_node()
+            .bounding_box()
+            .unwrap();
+        let y = ((slider.y0 + slider.y1) / 2.0) as f32;
+        let start = [slider.x0 as f32 + 12.0, y];
+        let end = [slider.x1 as f32 - 1.0, y];
+        pointer(&mut h, start, None);
+        pointer(&mut h, start, Some(true));
+        pointer(&mut h, end, None);
+        pointer(&mut h, end, Some(false));
+        drop(h);
+        let [UiCommand::PatchHotkeys {
+            ops,
+            clear_remap: None,
+        }] = out.as_slice()
+        else {
+            panic!("{out:?}")
+        };
+        let [HotkeyOp::Set { binding }] = ops.as_slice() else {
+            panic!("{ops:?}")
+        };
+        if mode == HotkeyMode::Smart {
+            assert_eq!(binding.latch_ms, LATCH_MS_RANGE.1);
+        } else {
+            assert_eq!(binding.min_hold_ms, HOLD_MS_RANGE.1);
+        }
+    }
+}
+
+#[test]
+fn invalidating_detect_forgets_both_binding_and_command_owners() {
+    use hako_core::hotkey::*;
+    let mut hk = hotkeys::HotkeysUi::default();
+    hk.receive(HotkeysState::default());
+    hk.sync(false);
+    let mut out = Vec::new();
+    let late = HotkeyCaptureState {
+        chord: vec![hako_core::remap::EvdevKey(183)],
+        done: true,
+        ..Default::default()
+    };
+    hk.detect(hk.file().unwrap().bindings[0].clone(), &mut out);
+    out.clear();
+    hk.invalidate_capture();
+    hk.capture_update(late.clone());
+    hk.frame(&mut out);
+    assert!(out.is_empty());
+    hk.detect_chord("command", &mut out);
+    hk.invalidate_capture();
+    hk.capture_update(late);
+    hk.frame(&mut out);
+    assert!(hk.take_chord("command").is_none());
+}
+
+#[test]
+fn detect_does_not_restore_removed_or_disabled_hotkeys() {
+    use hako_core::hotkey::*;
+    for remove in [false, true] {
+        let mut hk = hotkeys::HotkeysUi::default();
+        let mut state = HotkeysState::default();
+        hk.receive(state.clone());
+        hk.sync(false);
+        let mut out = Vec::new();
+        hk.detect(state.file.bindings[0].clone(), &mut out);
+        out.clear();
+        if remove {
+            state.file.bindings.remove(0);
+        } else {
+            state.file.bindings[0].enabled = false;
+        }
+        hk.receive(state.clone());
+        hk.sync(false);
+        hk.capture_update(HotkeyCaptureState {
+            chord: vec![hako_core::remap::EvdevKey(183)],
+            done: true,
+            ..Default::default()
+        });
+        hk.frame(&mut out);
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(hk.file(), Some(&state.file));
+        assert!(hk.detecting().is_none());
+    }
+}
+
+#[test]
 fn hotkey_edits_are_validated_before_they_are_sent() {
     use hako_core::hotkey::*;
     use hako_core::remap::EvdevKey;
@@ -3034,6 +3229,7 @@ fn hotkey_edits_are_validated_before_they_are_sent() {
     assert!(matches!(out.as_slice(), [UiCommand::StartHotkeyCapture]));
     out.clear();
     hk.capture_update(HotkeyCaptureState {
+        session: 1,
         held: vec![],
         chord: vec![EvdevKey(KEY_RIGHTCTRL), EvdevKey(KEY_SPACE)],
         done: true,
@@ -3051,7 +3247,11 @@ fn hotkey_edits_are_validated_before_they_are_sent() {
         ..Default::default()
     });
     hk.frame(&mut out);
-    let [UiCommand::PatchHotkeys(ops)] = out.as_slice() else {
+    let [UiCommand::PatchHotkeys {
+        ops,
+        clear_remap: None,
+    }] = out.as_slice()
+    else {
         panic!("{out:?}");
     };
     assert!(matches!(&ops[..], [HotkeyOp::Set { binding }] if binding.keys == [EvdevKey(183)]));
@@ -3170,7 +3370,7 @@ fn a_hotkey_conflict_offers_three_answers() {
     click(&mut h, "Both");
     let sent = sent(&mut h);
     assert!(
-        matches!(sent.as_slice(), [UiCommand::PatchHotkeys(ops)]
+        matches!(sent.as_slice(), [UiCommand::PatchHotkeys { ops, clear_remap: None }]
             if matches!(&ops[..], [HotkeyOp::Set { binding }] if binding.with_remaps)),
         "{sent:?}"
     );
@@ -3342,6 +3542,25 @@ fn jarvis_shows_what_it_hears_and_did() {
 }
 
 #[test]
+fn clearing_legacy_fullscreen_pause_does_not_open_the_mic() {
+    use hako_core::voice::VoiceOp;
+    for enabled in [false, true] {
+        let mut v = jarvis_voice();
+        v.file.enabled = enabled;
+        v.file.jarvis.enabled = true;
+        v.file.jarvis.pause_when_fullscreen = true;
+        let mut h = drive_voice(voice_app(Some(v)));
+        click(&mut h, "Clear fullscreen preference");
+        let commands = sent(&mut h);
+        let [UiCommand::PatchVoice(ops)] = commands.as_slice() else {
+            panic!("{commands:?}");
+        };
+        assert!(matches!(ops.as_slice(), [VoiceOp::SetJarvis { jarvis }]
+            if !jarvis.enabled && !jarvis.pause_when_fullscreen));
+    }
+}
+
+#[test]
 fn jarvis_turns_on_only_once_both_models_are_ready() {
     use egui_kittest::kittest::Queryable;
     use hako_core::voice::{ModelStatus, VoiceOp};
@@ -3361,10 +3580,10 @@ fn jarvis_turns_on_only_once_both_models_are_ready() {
     no_wake.wake_model = None;
     let mut h = drive_voice(voice_app(Some(no_wake)));
     assert!(shown(&h, why));
-    fn toggle(h: &Driven) -> egui_kittest::kittest::Node<'_> {
+    fn toggle(h: &Driven) -> egui_kittest::Node<'_> {
         h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Listen for the wake word")
     }
-    assert!(toggle(&h).is_disabled());
+    assert!(toggle(&h).accesskit_node().is_disabled());
     let label = format!(
         "Download {}",
         voice::fmt_size(hako_core::voice::CATALOG.kws.size)
@@ -3471,13 +3690,38 @@ fn command_drafts_build_every_action_kind() {
     let mut f = VoiceFile::default();
     f.jarvis.commands = user_commands();
     let d = CommandDraft {
-        index: Some(1),
+        original: Some((1, f.jarvis.commands[1].clone())),
         ..draft(CommandKind::Type)
     };
     let j = save_command(&f, &d).unwrap();
     assert_eq!(j.commands.len(), 5);
     assert_eq!(j.commands[1].say, ["do it", "now {slot}"]);
     assert_eq!(j.commands[0], f.jarvis.commands[0]);
+}
+
+#[test]
+fn stale_command_edits_neither_replace_the_next_command_nor_append() {
+    let mut f = jarvis_voice().file;
+    f.jarvis.commands = user_commands();
+    let mut d = voice::CommandDraft::edit(1, &f.jarvis.commands[1]);
+    d.phrases = "a new phrase".into();
+    assert!(voice::save_command(&f, &d).is_ok());
+    let mut remote = jarvis_voice();
+    remote.file = f.clone();
+    let mut app = voice_app(Some(remote.clone()));
+    app.voice.command = Some(d.clone());
+    let mut h = drive_voice(app);
+    // Even while another pending patch defers sync, the newer list wins.
+    remote.file.jarvis.commands.remove(0);
+    h.state_mut().0.voice.busy = true;
+    h.state_mut().0.voice.receive(remote);
+    click(&mut h, "Save command");
+    assert!(sent(&mut h).is_empty());
+    assert!(h.state().0.voice.command.as_ref().unwrap().error.is_some());
+    f.jarvis.commands.remove(0);
+    assert!(voice::save_command(&f, &d).is_err());
+    f.jarvis.commands.truncate(1);
+    assert!(voice::save_command(&f, &d).is_err());
 }
 
 #[test]
@@ -3570,7 +3814,11 @@ fn add_push_to_command_hotkey_detects_then_sets_a_jarvis_binding() {
     });
     h.run_steps(2);
     let sent = sent(&mut h);
-    let [UiCommand::PatchHotkeys(ops)] = sent.as_slice() else {
+    let [UiCommand::PatchHotkeys {
+        ops,
+        clear_remap: None,
+    }] = sent.as_slice()
+    else {
         panic!("{sent:?}")
     };
     assert!(

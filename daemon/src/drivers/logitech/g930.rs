@@ -19,7 +19,6 @@ use hako_core::catalog::{SettingKey, SettingMeta, SettingValue, SettingsMap};
 use hako_core::config::{get_setting, merge_setting, ConfigPaths};
 use hako_core::device::{BatteryState, DeviceId, DeviceKind, DeviceSnapshot};
 use std::time::{Duration, Instant};
-use tracing::warn;
 
 #[cfg(test)]
 pub const PIDS: [u16; 1] = [0x0a1f];
@@ -85,13 +84,15 @@ pub fn open(pid: u16, ctx: &DriverCtx) -> Opened {
         },
         last_poll: Instant::now(),
         last_error: None,
+        battery_error: None,
     };
-    let saved = get_setting(&a.settings, SettingKey::MicSideTone).and_then(|v| v.as_int());
-    if let Some(v) = saved.and_then(|v| u8::try_from(v).ok()) {
-        if let Err(e) = a.send(&mut sidetone_request(v)) {
-            warn!("G930: restore sidetone: {e}");
+    a.last_error = super::restore_headset("G930", &[SettingKey::MicSideTone], |key| {
+        let saved = get_setting(&a.settings, key).and_then(|v| v.as_int());
+        if let Some(v) = saved.and_then(|v| u8::try_from(v).ok()) {
+            a.send(&mut sidetone_request(v))?;
         }
-    }
+        Ok(())
+    });
     a.poll_battery();
     Ok(vec![Box::new(a)])
 }
@@ -114,6 +115,7 @@ struct G930 {
     battery: BatteryState,
     last_poll: Instant,
     last_error: Option<String>,
+    battery_error: Option<String>,
 }
 
 impl G930 {
@@ -145,11 +147,11 @@ impl G930 {
         match read() {
             Ok(raw) => {
                 self.battery.percent = battery_percent(raw);
-                self.last_error = None;
+                self.battery_error = None;
             }
             Err(e) => {
                 self.battery.percent = None;
-                self.last_error = Some(format!("battery: {e:#}"));
+                self.battery_error = Some(format!("battery: {e:#}"));
             }
         }
     }
@@ -169,7 +171,10 @@ impl DeviceAdapter for G930 {
             batteries: vec![self.battery.clone()],
             settings: self.settings.clone(),
             controls: controls(),
-            last_error: self.last_error.clone(),
+            last_error: self
+                .last_error
+                .clone()
+                .or_else(|| self.battery_error.clone()),
         }
     }
 

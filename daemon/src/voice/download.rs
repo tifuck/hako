@@ -118,11 +118,13 @@ impl Download {
             .min(self.main.size)
     }
 
-    /// Stop curl and delete the `.part`. Never waits for the thread: its
-    /// late outcome has a stale generation.
+    /// The next download can reuse the same `.part` (including the VAD),
+    /// so the old writer must finish its cleanup before we release the slot.
     pub fn cancel(mut self) {
         self.stop.store(CANCEL, Ordering::Relaxed);
-        self.thread = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
         let _ = std::fs::remove_file(self.main.part());
     }
 }
@@ -238,13 +240,17 @@ fn fetch(f: &Fetch, stop: &AtomicU8) -> Result<bool> {
         let _ = std::fs::remove_file(&part);
         bail!("download incomplete: {got} of {} bytes", f.size);
     }
-    let sum = sha256_file(&part)?;
+    let Some(sum) = sha256_file(&part, stop)? else {
+        if stop.load(Ordering::Relaxed) == CANCEL {
+            let _ = std::fs::remove_file(&part);
+        }
+        return Ok(false);
+    };
     if !sum.eq_ignore_ascii_case(&f.sha256) {
         let _ = std::fs::remove_file(&part);
         bail!("checksum mismatch: the download is not the pinned file");
     }
-    // Stopped while hashing: not moved into place (a cancel deleted the
-    // `.part`, or a new download of the same file may be writing it).
+    // Stopped after hashing: not moved into place.
     if stop.load(Ordering::Relaxed) != RUN {
         return Ok(false);
     }
@@ -360,13 +366,24 @@ pub fn extract_kws(archive: &Path, into: &Path) -> Result<()> {
 
 /// SHA-256 of a file (lowercase hex). `sha256sum` reads it over stdin, so
 /// no path is ever parsed or printed back.
-pub fn sha256_file(path: &Path) -> Result<String> {
+fn sha256_file(path: &Path, stop: &AtomicU8) -> Result<Option<String>> {
     let input = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let out = Command::new("/usr/bin/sha256sum")
+    let mut child = Command::new("/usr/bin/sha256sum")
         .stdin(input)
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .context("cannot run sha256sum")?;
+    // A model can be several GB; don't block the voice actor on its hash.
+    while child.try_wait()?.is_none() {
+        if stop.load(Ordering::Relaxed) != RUN {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(POLL);
+    }
+    let out = child.wait_with_output()?;
     if !out.status.success() {
         warn!("sha256sum: {}", String::from_utf8_lossy(&out.stderr).trim());
         bail!("sha256sum failed");
@@ -376,6 +393,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         .next()
         .map(str::to_string)
         .context("sha256sum printed no sum")
+        .map(Some)
 }
 
 #[cfg(test)]
@@ -395,7 +413,7 @@ mod tests {
         std::fs::write(&src, body).unwrap();
         (
             format!("file://{}", src.display()),
-            sha256_file(&src).unwrap(),
+            sha256_file(&src, &AtomicU8::new(RUN)).unwrap().unwrap(),
         )
     }
 
@@ -429,6 +447,44 @@ mod tests {
         assert!(!f.part().exists());
         // Present with the right size: not fetched again.
         assert_eq!(run(vec![f]), Ok(true));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn cancel_finishes_cleanup_before_a_retry_reuses_the_part() {
+        let d = dir("cancel");
+        let (url, sha256) = served(&d, b"model");
+        let f = Fetch {
+            url,
+            size: 5,
+            sha256,
+            dest: d.join("model.gguf"),
+        };
+        let stop = Arc::new(AtomicU8::new(RUN));
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn({
+            let stop = stop.clone();
+            let part = f.part();
+            move || {
+                while stop.load(Ordering::Relaxed) == RUN {
+                    std::thread::yield_now();
+                }
+                std::fs::write(part, b"last write").unwrap();
+                tx.send(()).unwrap();
+            }
+        });
+        let dl = Download {
+            id: "m".into(),
+            quant: "Q8_0".into(),
+            main: f.clone(),
+            stop,
+            thread: Some(thread),
+        };
+        dl.cancel();
+        rx.try_recv().expect("writer still running after cancel");
+        assert!(!f.part().exists());
+        assert_eq!(run(vec![f.clone()]), Ok(true));
+        assert_eq!(std::fs::read(&f.dest).unwrap(), b"model");
         let _ = std::fs::remove_dir_all(d);
     }
 

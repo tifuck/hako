@@ -250,6 +250,7 @@ fn open(pid: u16, ctx: &DriverCtx) -> Opened {
         },
         dev: Some(Box::new(dev)),
         settings: SettingsMap::new(),
+        gm11_colour: gm11::CUSTOM,
         last_error: None,
     };
     defaults(p, &mut a.settings);
@@ -298,6 +299,7 @@ struct Lighting {
     id: DeviceId,
     dev: Option<Box<dyn Link>>,
     settings: SettingsMap,
+    gm11_colour: u8,
     last_error: Option<String>,
 }
 
@@ -356,7 +358,10 @@ impl Lighting {
                 };
                 let r = self.gm11_xfer(&gm11::read_params(style))?;
                 let (bright, speed, colour) = gm11::parse_params(&r);
-                // Colour 7 is the custom entry, which is not read back.
+                // The custom entry's RGB is unreadable. Keep its index, not the UI fallback.
+                if e.color && colour <= gm11::CUSTOM {
+                    self.gm11_colour = colour;
+                }
                 self.show(e, bright, speed, gk30::PALETTE.get(colour as usize));
             }
         }
@@ -389,7 +394,7 @@ impl Lighting {
     }
 
     /// Write the look in `settings`, then read it back.
-    fn apply(&mut self) -> Result<()> {
+    fn apply(&mut self, key: SettingKey) -> Result<()> {
         let e = effect_of(self.proto, &self.settings);
         let bright = get_setting(&self.settings, SettingKey::Brightness)
             .and_then(|v| v.as_int())
@@ -429,14 +434,21 @@ impl Lighting {
                 );
             }
             Proto::Gm11 => {
-                if e.color {
+                let colour = if e.color
+                    && matches!(
+                        key,
+                        SettingKey::ColorR | SettingKey::ColorG | SettingKey::ColorB
+                    ) {
                     self.gm11_xfer(&gm11::palette_cmd())?;
                     self.dev
                         .as_mut()
                         .context("not connected")?
                         .write(&gm11::palette_report(rgb))?;
-                }
-                for c in gm11::style(e, bright, speed) {
+                    gm11::CUSTOM
+                } else {
+                    self.gm11_colour
+                };
+                for c in gm11::style(e, bright, speed, colour) {
                     self.gm11_xfer(&c)?;
                 }
                 let style = self.gm11_style()?;
@@ -447,7 +459,7 @@ impl Lighting {
                 );
                 if e.style != 0 {
                     let r = self.gm11_xfer(&gm11::read_params(style))?;
-                    let (b, s, colour) = gm11::parse_params(&r);
+                    let (b, s, back) = gm11::parse_params(&r);
                     ensure!(
                         b == bright,
                         "the mouse reports brightness {b} instead of {bright}"
@@ -457,10 +469,10 @@ impl Lighting {
                         "the mouse reports speed {s} instead of {speed}"
                     );
                     ensure!(
-                        !e.color || colour == gm11::CUSTOM,
-                        "the mouse reports colour {colour} instead of {}",
-                        gm11::CUSTOM
+                        !e.color || back == colour,
+                        "the mouse reports colour {back} instead of {colour}"
                     );
+                    self.gm11_colour = colour;
                 }
             }
         }
@@ -489,7 +501,7 @@ impl DeviceAdapter for Lighting {
     fn set(&mut self, key: SettingKey, value: SettingValue) -> Result<()> {
         let before = self.settings.clone();
         merge_setting(&mut self.settings, key, value);
-        if let Err(e) = self.apply() {
+        if let Err(e) = self.apply(key) {
             // Part of the look may be stored on the device: show what it holds.
             self.settings = before;
             let e = match self.read_state() {
@@ -572,6 +584,7 @@ mod tests {
             },
             dev: None,
             settings: SettingsMap::new(),
+            gm11_colour: gm11::CUSTOM,
             last_error: None,
         };
         defaults(Proto::Gk30, &mut a.settings);
@@ -630,6 +643,7 @@ mod tests {
             },
             dev: Some(Box::new(fake)),
             settings: SettingsMap::new(),
+            gm11_colour: gm11::CUSTOM,
             last_error: None,
         };
         defaults(Proto::Gk30, &mut a.settings);
@@ -673,6 +687,7 @@ mod tests {
         /// Style, brightness, param; then the last command.
         state: std::sync::Mutex<([u8; 3], gm11::Cmd)>,
         max_brightness: u8,
+        palette: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     }
 
     impl Link for FakeGm11 {
@@ -698,13 +713,18 @@ mod tests {
             }
             Ok(buf.len())
         }
-        fn write(&mut self, _report: &[u8]) -> Result<()> {
+        fn write(&mut self, report: &[u8]) -> Result<()> {
+            self.palette
+                .lock()
+                .unwrap()
+                .extend_from_slice(&report[22..25]);
             Ok(())
         }
     }
 
     #[test]
     fn a_gm11_write_is_read_back_beyond_its_style() {
+        let palette = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut a = Lighting {
             name: "t",
             kind: DeviceKind::Mouse,
@@ -717,8 +737,10 @@ mod tests {
             dev: Some(Box::new(FakeGm11 {
                 state: ([2, 100, gm11::CUSTOM], [0; 9]).into(),
                 max_brightness: 100,
+                palette: palette.clone(),
             })),
             settings: SettingsMap::new(),
+            gm11_colour: gm11::CUSTOM,
             last_error: None,
         };
         defaults(Proto::Gm11, &mut a.settings);
@@ -737,5 +759,8 @@ mod tests {
             .unwrap();
         let breathing = SettingValue::Text("breathing".into());
         a.set(SettingKey::Effect, breathing).unwrap();
+        assert!(palette.lock().unwrap().is_empty());
+        a.set(SettingKey::ColorG, SettingValue::Int(10)).unwrap();
+        assert_eq!(*palette.lock().unwrap(), [255, 10, 255]);
     }
 }

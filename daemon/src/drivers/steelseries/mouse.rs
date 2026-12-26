@@ -732,7 +732,11 @@ fn setting_controls(spec: &MouseSpec, settings: &SettingsMap) -> Vec<SettingMeta
                 SettingOption::int(100, "High"),
             ],
         )),
-        _ => c.push(SettingMeta::slider(K::Brightness, "Brightness", 0.0, 100.0, 1.0).unit("%")),
+        _ => c.push(
+            SettingMeta::slider(K::Brightness, "Brightness", 0.0, 100.0, 1.0)
+                .unit("%")
+                .hidden(rainbow && light.brightness == Brightness::Inline),
+        ),
     }
     if colors {
         for (key, label) in [
@@ -880,6 +884,10 @@ impl MouseAdapter {
                     .map(|p| brightness_payloads(light.brightness, p))
                     .unwrap_or_default();
                 if rainbow_on(spec, s) {
+                    // Inline brightness travels in a colour command, which ends rainbow.
+                    if key == K::Brightness && light.brightness == Brightness::Inline {
+                        return vec![];
+                    }
                     out.extend(light.rainbow.map(<[u8]>::to_vec));
                 } else if !matches!(light.zones, Zones::None) {
                     out.extend(light.steady.iter().map(|p| p.to_vec()));
@@ -1502,6 +1510,27 @@ mod tests {
         );
         assert!(c[0].validate(&SettingValue::Int(800)).is_ok());
         assert!(c[0].validate(&SettingValue::Int(600)).is_err());
+
+        let mut rival = spec;
+        rival.light.zones = Zones::Rival3;
+        rival.light.brightness = Brightness::Inline;
+        rival.light.rainbow = Some(&[0x06, 0, 0]);
+        let mut settings = SettingsMap::new();
+        for (effect, hidden) in [("rainbow", true), ("static", false)] {
+            merge_setting(
+                &mut settings,
+                SettingKey::Effect,
+                SettingValue::Text(effect.into()),
+            );
+            let c = controls(&rival, &settings);
+            assert_eq!(
+                c.iter()
+                    .find(|m| m.key == SettingKey::Brightness)
+                    .unwrap()
+                    .hidden,
+                hidden
+            );
+        }
     }
 
     #[test]

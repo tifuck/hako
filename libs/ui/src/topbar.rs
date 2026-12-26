@@ -266,16 +266,11 @@ fn color_button(
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{name} color"))
     });
     let popup = ui.id().with(("color", key));
-    if resp.clicked() {
-        ui.memory_mut(|m| m.toggle_popup(popup));
-    }
     let draft_id = popup.with("draft");
-    egui::popup::popup_below_widget(
-        ui,
-        popup,
-        &resp,
-        egui::PopupCloseBehavior::CloseOnClickOutside,
-        |ui| {
+    egui::Popup::from_toggle_button_response(&resp)
+        .id(popup)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
             ui.set_width(228.0);
             ui.label(
                 egui::RichText::new(format!("{name} color"))
@@ -347,8 +342,7 @@ fn color_button(
                     }
                 });
             });
-        },
-    );
+        });
     // The custom picker applies once the pointer is up, so a drag does not
     // rewrite the extension on every frame.
     if let Some(hsv) = ui.ctx().data(|m| m.get_temp::<HsvaGamma>(draft_id)) {

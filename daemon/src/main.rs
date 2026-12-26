@@ -157,6 +157,7 @@ async fn run(daemon_lock: &mut Option<std::fs::File>) -> Result<()> {
     let lock = default_socket_path().with_extension("lock");
     let (listener, held) = ipc_server::bind(&socket, &lock)?;
     *daemon_lock = Some(held);
+    let socket_id = ipc_server::socket_identity(&socket)?;
 
     // Left by a daemon that died mid-write (a running process's stay).
     let stale = remove_stale_temp_files(&paths);
@@ -227,7 +228,9 @@ async fn run(daemon_lock: &mut Option<std::fs::File>) -> Result<()> {
             }
         }
     }
-    let _ = std::fs::remove_file(&socket);
+    if let Err(e) = ipc_server::remove_socket(&socket, socket_id) {
+        warn!("socket cleanup: {e:#}");
+    }
     result
 }
 
@@ -281,13 +284,18 @@ fn reset_audio_cli(socket: &std::path::Path, paths: &ConfigPaths) -> Result<()> 
     }
     // No daemon: also remove line-in links an older version left behind.
     let audio = AudioService::new();
-    let aux = load_app_config(paths).map(|c| c.aux).unwrap_or_default();
-    if let Err(e) = audio.remove_orphan_aux_links(&aux) {
-        warn!("orphan AUX links: {e:#}");
-    }
-    audio.reset_all()?;
+    let links = load_app_config(paths).and_then(|cfg| audio.remove_orphan_aux_links(&cfg.aux));
+    reset_result(links, audio.reset_all())?;
     println!("{{\"ok\":true,\"local\":true}}");
     Ok(())
+}
+
+fn reset_result(links: Result<()>, reset: Result<()>) -> Result<()> {
+    match (links, reset) {
+        (Ok(()), result) => result,
+        (Err(e), Ok(())) => anyhow::bail!("orphan AUX links: {e:#}"),
+        (Err(e), Err(other)) => anyhow::bail!("orphan AUX links: {e:#}; audio reset: {other:#}"),
+    }
 }
 
 /// The daemon's `ResetAudio` reply (also a failure it reports); `None` when
@@ -316,6 +324,15 @@ fn reset_via_daemon(
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn reset_reports_partial_and_combined_failures() {
+        let links = || Err(anyhow::anyhow!("unreadable config"));
+        assert!(reset_result(links(), Ok(())).is_err());
+        let e = reset_result(links(), Err(anyhow::anyhow!("bad sink"))).unwrap_err();
+        assert!(e.to_string().contains("unreadable config"));
+        assert!(e.to_string().contains("bad sink"));
+    }
 
     #[test]
     fn the_kill_switch_gives_up_on_a_daemon_that_hangs_and_reports_its_failure() {

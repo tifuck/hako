@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.30"
+version = "0.2.31"
 edition = "2021"
 license = "MIT"
 authors = ["hako"]
@@ -21,7 +21,7 @@ hako-core = { path = "libs/core" }
 hako-ui = { path = "libs/ui" }
 hako-audio = { path = "libs/audio" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 toml = "0.8"
 anyhow = "1"
 tracing = "0.1"
@@ -29,12 +29,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "fs", "signal", "process"] }
 dirs = "6"
 clap = { version = "4", features = ["derive"] }
-eframe = { version = "0.31", default-features = true }
-egui = "0.31"
+eframe = { version = "0.32", default-features = true }
+egui = "0.32"
 # SVG loader (resvg) for the logo, drawn from branding/parts at screen resolution.
 # PipeWire client (daemon audio engine only; the UI never links it).
 pipewire = "0.10.1"
-egui_extras = { version = "0.31", default-features = false, features = ["svg"] }
+egui_extras = { version = "0.32", default-features = false, features = ["svg"] }
 
 # The effects library embeds tract and the DeepFilterNet model; its symbols
 # alone are ~11 MB.

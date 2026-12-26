@@ -327,6 +327,15 @@ impl QmkKeyboard {
 
     /// Run `detect`; a failure is shown and retried from `tick`.
     fn connect(&mut self) {
+        // The worker must see save mode even when a probe or state read fails.
+        self.channel = None;
+        if self.saving() {
+            merge_setting(
+                &mut self.settings,
+                SettingKey::SaveToDevice,
+                SettingValue::Bool(true),
+            );
+        }
         let result = self.detect();
         self.detect_tries = self.detect_tries.saturating_add(1);
         match result {
@@ -393,9 +402,9 @@ impl QmkKeyboard {
             self.name,
             ch.map_or("none", Channel::label)
         );
-        self.channel = ch;
         if let Some(ch) = ch {
             self.read_state(ch)?;
+            self.channel = Some(ch);
             self.reapply(ch)?;
         }
         Ok(())
@@ -578,7 +587,8 @@ impl DeviceAdapter for QmkKeyboard {
         if key == SettingKey::SaveToDevice {
             let on = value.as_bool().unwrap_or(false);
             // Switching on stores the current state once; off writes nothing.
-            if let (true, Some(ch)) = (on, self.channel) {
+            if on {
+                let ch = self.channel.context("VIA lighting not ready")?;
                 if let Err(e) = self.save(ch) {
                     self.last_error = Some(e.to_string());
                     return Err(e);
@@ -1286,6 +1296,36 @@ mod tests {
         assert!(kb.snapshot().controls.is_empty());
         let e = kb.set(SettingKey::Brightness, SettingValue::Int(5));
         assert!(e.unwrap_err().to_string().contains("does not speak VIA"));
+    }
+
+    #[test]
+    fn failed_state_read_exposes_save_mode_but_not_lighting() {
+        let mut chosen = SettingsMap::new();
+        merge_setting(
+            &mut chosen,
+            SettingKey::SaveToDevice,
+            SettingValue::Bool(true),
+        );
+        let (mut fake, sent) = Fake::new(Some(0x000c), Some(vec![3]));
+        fake.dropped = vec![2];
+        let mut kb = keyboard(fake, chosen);
+        kb.connect();
+        let snap = kb.snapshot();
+        assert_eq!(
+            get_setting(&snap.settings, SettingKey::SaveToDevice),
+            Some(&SettingValue::Bool(true))
+        );
+        assert!(snap.controls.is_empty());
+        assert!(kb
+            .set(SettingKey::Brightness, SettingValue::Int(50))
+            .is_err());
+        kb.set(SettingKey::SaveToDevice, SettingValue::Bool(false))
+            .unwrap();
+        kb.connect();
+        kb.set(SettingKey::Brightness, SettingValue::Int(50))
+            .unwrap();
+        assert!(saves(&sent).is_empty());
+        let _ = std::fs::remove_dir_all(kb.paths.root);
     }
 
     #[test]

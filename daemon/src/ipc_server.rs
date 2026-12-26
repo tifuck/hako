@@ -14,7 +14,7 @@ use hako_core::protocol::AdapterEvent;
 use hako_core::remap::CancelCaptureParams;
 use hako_core::{read_json_frame, write_json_frame, FrameTooLarge};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -64,14 +64,39 @@ pub fn bind(socket_path: &Path, lock_path: &Path) -> Result<(UnixListener, std::
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         bail!("hakod is already running (lock {})", lock_path.display());
     }
-    if std::os::unix::net::UnixStream::connect(socket_path).is_ok() {
-        bail!("hakod is already running on {}", socket_path.display());
-    }
-    let _ = std::fs::remove_file(socket_path);
-    let listener = UnixListener::bind(socket_path)?;
+    let listener = match UnixListener::bind(socket_path) {
+        Ok(listener) => listener,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            let stale = socket_identity(socket_path)?;
+            match std::os::unix::net::UnixStream::connect(socket_path) {
+                Ok(_) => bail!("hakod is already running on {}", socket_path.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                Err(e) => return Err(e.into()),
+            }
+            remove_socket(socket_path, stale)?;
+            UnixListener::bind(socket_path)?
+        }
+        Err(e) => return Err(e.into()),
+    };
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
     info!("listening on {}", socket_path.display());
     Ok((listener, lock))
+}
+
+pub fn socket_identity(path: &Path) -> Result<(u64, u64)> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_socket() {
+        bail!("{} is not a socket", path.display());
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+pub fn remove_socket(path: &Path, expected: (u64, u64)) -> Result<()> {
+    if socket_identity(path)? != expected {
+        bail!("{} was replaced", path.display());
+    }
+    std::fs::remove_file(path)?;
+    Ok(())
 }
 
 pub async fn serve(listener: UnixListener, hub: Arc<DaemonHub>) -> Result<()> {
@@ -785,6 +810,25 @@ mod tests {
         );
         assert_eq!(nodes, 1, "one stream for the node target");
         assert_eq!(after, 0, "meter stream outlived its client");
+    }
+
+    #[tokio::test]
+    async fn bind_and_shutdown_leave_unrelated_files_alone() {
+        let dir = std::env::temp_dir().join(format!("hako-socket-file-{}", std::process::id()));
+        let (sock, lock) = (dir.join("d.sock"), dir.join("d.lock"));
+        let live = bind(&sock, &lock).unwrap();
+        let identity = socket_identity(&sock).unwrap();
+        drop(live);
+        std::fs::remove_file(&sock).unwrap();
+        std::fs::write(&sock, "keep").unwrap();
+        assert!(remove_socket(&sock, identity).is_err());
+        assert!(bind(&sock, &lock).is_err());
+        assert_eq!(std::fs::read_to_string(&sock).unwrap(), "keep");
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&sock, &link).unwrap();
+        assert!(bind(&link, &lock).is_err());
+        assert!(link.is_symlink());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

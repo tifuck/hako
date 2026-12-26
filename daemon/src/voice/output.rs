@@ -1,7 +1,7 @@
 //! Getting text into the focused window: hakod's own uinput keyboard (Type,
 //! the paste key), the clipboard tools (`wl-copy` / `xclip`), an external
 //! typing tool or a user command. One thread runs the jobs in order and
-//! never while a physical modifier is held (typed letters would become
+//! never while an app-visible modifier is held (typed letters would become
 //! shortcuts).
 
 use crate::hotkeys::VOICE_KEYBOARD_NAME;
@@ -111,8 +111,8 @@ pub struct OutputQueue {
 }
 
 impl OutputQueue {
-    /// `held`: a physical modifier is down (jobs wait until it is not).
-    /// `exec` is told whether its job went stale (cancelled) meanwhile;
+    /// `held`: an app-visible modifier is down (jobs wait until it is not).
+    /// `exec` gets the same cancellable wait to run before each chord;
     /// `on_error` gets a failed job's session and why.
     pub fn start(
         mut exec: impl FnMut(Job, &dyn Fn() -> bool) -> Result<()> + Send + 'static,
@@ -134,10 +134,14 @@ impl OutputQueue {
                     for (epoch, job) in rx {
                         let session = job.session();
                         let stale = || stop.load(Ordering::Relaxed) || gate.stale(epoch, session);
-                        if job != Job::Warm {
+                        let wait_or_cancel = || {
                             while held() && !stale() {
                                 std::thread::sleep(HELD_POLL);
                             }
+                            stale()
+                        };
+                        if job != Job::Warm {
+                            wait_or_cancel();
                         }
                         if stop.load(Ordering::Relaxed) {
                             return;
@@ -147,7 +151,7 @@ impl OutputQueue {
                         {
                             continue;
                         }
-                        if let Err(e) = exec(job, &stale) {
+                        if let Err(e) = exec(job, &wait_or_cancel) {
                             if let Some(s) = session {
                                 remember(&mut failed, s);
                             }
@@ -584,7 +588,7 @@ pub struct Outputter {
 }
 
 impl Outputter {
-    /// `stale`: the job was cancelled (checked between keys).
+    /// `stale` waits for modifiers to lift or returns true if cancelled.
     pub fn run(&mut self, job: Job, stale: &dyn Fn() -> bool) -> Result<()> {
         match job {
             Job::Warm => {
@@ -598,7 +602,7 @@ impl Outputter {
                     if stale() {
                         break;
                     }
-                    self.chord(&[], KeyCode::KEY_BACKSPACE.0, delay)?;
+                    self.chord(&[], KeyCode::KEY_BACKSPACE.0, delay, stale)?;
                 }
                 Ok(())
             }
@@ -609,7 +613,7 @@ impl Outputter {
                     SubmitKey::CtrlEnter => &[KeyCode::KEY_LEFTCTRL.0],
                     SubmitKey::ShiftEnter => &[KeyCode::KEY_LEFTSHIFT.0],
                 };
-                self.chord(mods, KeyCode::KEY_ENTER.0, delay)
+                self.chord(mods, KeyCode::KEY_ENTER.0, delay, stale)
             }
             Job::Copy(text) => {
                 let clip = clipboard().map_err(anyhow::Error::msg)?;
@@ -621,15 +625,27 @@ impl Outputter {
                 }
                 let delay = key_delay(&ctx);
                 let (last, held) = keys.split_last().expect("checked");
-                self.chord(held, *last, delay)
+                self.chord(held, *last, delay, stale)
             }
         }
     }
 
     /// [`Keyboard::chord`]; a failed write drops the keyboard, so the next
     /// job makes a new one.
-    fn chord(&mut self, mods: &[u16], code: u16, delay: Duration) -> Result<()> {
-        let r = self.keyboard()?.chord(mods, code, delay);
+    fn chord(
+        &mut self,
+        mods: &[u16],
+        code: u16,
+        delay: Duration,
+        stale: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        // Creating the keyboard or preparing the clipboard can take time.
+        // Check immediately before the press, never between press and release.
+        let keyboard = self.keyboard()?;
+        if stale() {
+            return Ok(());
+        }
+        let r = keyboard.chord(mods, code, delay);
         if r.is_err() {
             self.keyboard = None;
         }
@@ -658,7 +674,7 @@ impl Outputter {
         }
         match ctx.method {
             OutputMethod::Type => self.type_text(ctx, text, stale),
-            OutputMethod::Paste => self.paste(ctx, text),
+            OutputMethod::Paste => self.paste(ctx, text, stale),
             OutputMethod::Clipboard => clipboard()
                 .map_err(anyhow::Error::msg)?
                 .set(false, text.as_bytes()),
@@ -679,8 +695,8 @@ impl Outputter {
                 break;
             }
             match piece {
-                Piece::Key(code, mods) => self.chord(&mod_keys(mods), code, delay)?,
-                Piece::Paste(run) => self.paste(ctx, &run)?,
+                Piece::Key(code, mods) => self.chord(&mod_keys(mods), code, delay, stale)?,
+                Piece::Paste(run) => self.paste(ctx, &run, stale)?,
             }
         }
         Ok(())
@@ -688,7 +704,7 @@ impl Outputter {
 
     /// Clipboard and primary selection = `text`, the paste key, then both
     /// come back after `restore_ms`.
-    fn paste(&mut self, ctx: &Ctx, text: &str) -> Result<()> {
+    fn paste(&mut self, ctx: &Ctx, text: &str, stale: &dyn Fn() -> bool) -> Result<()> {
         let clip = clipboard().map_err(|e| anyhow!("cannot paste: {e}"))?;
         // shortcut: only text selections come back (an image on the
         // clipboard is replaced); upgrade with per-MIME-type copies if asked.
@@ -708,7 +724,7 @@ impl Outputter {
                 self.letter('v', ctx),
             ),
         };
-        let pasted = self.chord(&mods, key, delay);
+        let pasted = self.chord(&mods, key, delay, stale);
         if pasted.is_ok() {
             std::thread::sleep(Duration::from_millis(ctx.out.restore_ms.into()));
         }
@@ -1030,6 +1046,50 @@ mod tests {
                 Job::Text(ctx, "two".into())
             ]
         );
+    }
+
+    #[test]
+    fn a_modifier_pressed_mid_job_pauses_the_next_chord_until_release_or_cancel() {
+        let held = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let q = OutputQueue::start(
+            {
+                let held = held.clone();
+                move |_, wait_or_cancel| {
+                    assert!(!wait_or_cancel());
+                    held.store(true, Ordering::Relaxed);
+                    tx.send(None).unwrap();
+                    tx.send(Some(wait_or_cancel())).unwrap();
+                    Ok(())
+                }
+            },
+            {
+                let held = held.clone();
+                move || held.load(Ordering::Relaxed)
+            },
+            |_, _| {},
+        );
+        let ctx = Ctx {
+            method: OutputMethod::Type,
+            out: OutputSettings::default(),
+            layout: "us".into(),
+            session: Some(1),
+        };
+        for job in [Job::Text(ctx.clone(), "ab".into()), Job::Erase(ctx, 2)] {
+            let cancel = matches!(job, Job::Erase(..));
+            q.push(job);
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), None);
+            assert!(rx.recv_timeout(HELD_POLL * 3).is_err());
+            if cancel {
+                q.cancel(Some(1));
+            } else {
+                held.store(false, Ordering::Relaxed);
+            }
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Some(cancel)
+            );
+        }
     }
 
     #[test]

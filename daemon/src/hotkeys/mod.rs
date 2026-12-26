@@ -84,7 +84,10 @@ struct Inner {
     file: HotkeysFile,
     load_error: Option<String>,
     matcher: Matcher,
+    /// Held on the remap keyboard, never fed into physical chord matching.
+    virtual_modifiers: BTreeSet<u16>,
     capture: Option<Capture>,
+    capture_id: u64,
     /// Every keyboard / mouse node (the remap thread's last scan).
     inputs: Vec<InputNode>,
     devices: Vec<RemapDevice>,
@@ -176,7 +179,9 @@ impl HotkeyService {
                     file,
                     load_error,
                     matcher,
+                    virtual_modifiers: BTreeSet::new(),
                     capture: None,
+                    capture_id: 0,
                     inputs: Vec::new(),
                     devices: Vec::new(),
                     remap_capture: false,
@@ -213,9 +218,15 @@ impl HotkeyService {
 
     /// Actions whose feature is on; others never fire and show as inactive.
     pub fn set_active(&self, actions: BTreeSet<HotkeyAction>) {
-        let mut g = lock(&self.shared.inner);
-        g.matcher.set_active(actions);
-        self.shared.publish(&mut g);
+        let jarvis = actions.contains(&HotkeyAction::JarvisListen);
+        {
+            let mut g = lock(&self.shared.inner);
+            g.matcher.set_active(actions);
+            self.shared.publish(&mut g);
+        }
+        if !jarvis {
+            self.jarvis_ended();
+        }
     }
 
     /// The cancel action is only live while a recording runs.
@@ -223,10 +234,21 @@ impl HotkeyService {
         lock(&self.shared.inner).matcher.set_recording(recording);
     }
 
-    /// Modifier keys (evdev codes) apps see held right now: physically held
-    /// on a node hotkeys read, minus those a Block chord released for them.
+    /// Jarvis ended a push-to-command take independently of its binding.
+    pub fn jarvis_ended(&self) {
+        lock(&self.shared.inner).matcher.jarvis_ended();
+    }
+
+    /// Modifiers apps see held, including taps and macros on the remap keyboard.
     pub fn held_modifiers(&self) -> Vec<u16> {
-        lock(&self.shared.inner).matcher.held_modifiers()
+        let g = lock(&self.shared.inner);
+        let mut held = g.matcher.held_modifiers();
+        for &code in &g.virtual_modifiers {
+            if !held.contains(&code) {
+                held.push(code);
+            }
+        }
+        held
     }
 
     /// `GetHotkeys`. Blocking: may read the desktop's shortcuts.
@@ -270,7 +292,9 @@ impl HotkeyService {
     /// (replaces a capture that still runs).
     pub fn start_capture(&self) -> HotkeyCaptureState {
         let mut g = lock(&self.shared.inner);
-        let capture = Capture::new(Instant::now());
+        g.capture_id += 1;
+        let mut capture = Capture::new(Instant::now());
+        capture.state.session = g.capture_id;
         let state = capture.state.clone();
         g.capture = Some(capture);
         g.matcher.set_capturing(true);
@@ -292,6 +316,15 @@ impl HotkeyService {
 }
 
 impl Hotkeys {
+    /// Before a write add presses; after it replace the snapshot with what remains.
+    pub fn virtual_modifiers(&self, keys: impl Iterator<Item = u16>, replace: bool) {
+        let mut g = lock(&self.inner);
+        if replace {
+            g.virtual_modifiers.clear();
+        }
+        g.virtual_modifiers.extend(keys);
+    }
+
     /// Something to read for: a live binding or a capture.
     pub fn want_listen(&self) -> bool {
         let g = lock(&self.inner);
@@ -903,7 +936,7 @@ mod tests {
         hk.sync_nodes(BTreeMap::from([(3, info)]), t0);
 
         // A capture swallows presses: nothing fires.
-        svc.start_capture();
+        let first = svc.start_capture();
         hk.key(3, KEY_LEFTCTRL, 1, t0);
         hk.key(3, KEY_SPACE, 1, t0);
         hk.key(3, KEY_SPACE, 0, t0);
@@ -916,6 +949,8 @@ mod tests {
             .last()
             .unwrap();
         assert!(last.done && !last.cancelled);
+        assert_ne!(first.session, 0);
+        assert_eq!(last.session, first.session);
         assert_eq!(last.chord, [EvdevKey(KEY_LEFTCTRL), EvdevKey(KEY_SPACE)]);
 
         // Then the chord fires again.
@@ -929,7 +964,7 @@ mod tests {
         assert!(edges.try_recv().is_err());
 
         // A capture nobody finishes is cancelled.
-        svc.start_capture();
+        assert_ne!(svc.start_capture().session, first.session);
         hk.tick(t0 + capture::CAPTURE_LIMIT + Duration::from_secs(1));
         assert!(svc.cancel_capture().cancelled);
     }

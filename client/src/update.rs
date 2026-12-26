@@ -389,7 +389,9 @@ fn install_file(file: &Path, sum: &str, dir: &Path) -> Result<Option<String>> {
         return Err(e);
     }
     if name.ends_with(".deb") {
-        // apt installs rules and units and restarts the daemons (postinst).
+        // postinst only tries to restart running daemons. apt can succeed
+        // even if it couldn't reach our user manager or the restart failed.
+        let before = daemon_pid();
         run_input(
             Command::new("/usr/bin/pkexec").args(["/usr/bin/sh", "-c"]).arg(
                 "t=$(mktemp -d) && cat > \"$t/hako.deb\" && apt-get install -y \"$t/hako.deb\"; s=$?; rm -rf \"$t\"; exit $s",
@@ -397,7 +399,7 @@ fn install_file(file: &Path, sum: &str, dir: &Path) -> Result<Option<String>> {
             &data,
         )
         .context("install was cancelled or failed")?;
-        return Ok(None);
+        return Ok(deb_restart_warning(before, daemon_pid()));
     }
     run_input(
         Command::new("/usr/bin/tar")
@@ -429,6 +431,34 @@ fn install_file(file: &Path, sum: &str, dir: &Path) -> Result<Option<String>> {
     let restart = script_result(&out)?;
     let warn: Vec<String> = rules.into_iter().chain(restart).collect();
     Ok((!warn.is_empty()).then(|| warn.join(" ")))
+}
+
+fn daemon_pid() -> Option<u32> {
+    let out = Command::new("/usr/bin/systemctl")
+        .args([
+            "--user",
+            "show",
+            "-p",
+            "MainPID",
+            "--value",
+            "hakod.service",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok()
+}
+
+fn deb_restart_warning(before: Option<u32>, after: Option<u32>) -> Option<String> {
+    match (before, after) {
+        (Some(0), _) => None,
+        (Some(old), Some(new)) if new != 0 && old != new => None,
+        _ => Some(
+            "Installed, but could not confirm the daemon restarted. Check systemctl --user status hakod and, if needed, run systemctl --user restart hakod".into(),
+        ),
+    }
 }
 
 /// `install-user.sh`'s outcome: a warning when the files were installed but
@@ -1079,6 +1109,17 @@ mod tests {
         }
         assert!(!dir.exists());
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn deb_restart_respects_stopped_daemons_and_detects_stale_ones() {
+        assert_eq!(deb_restart_warning(Some(0), Some(0)), None);
+        assert_eq!(deb_restart_warning(Some(41), Some(42)), None);
+        for after in [Some(0), Some(41), None] {
+            assert!(deb_restart_warning(Some(41), after)
+                .unwrap()
+                .contains("systemctl --user restart hakod"));
+        }
     }
 
     #[test]

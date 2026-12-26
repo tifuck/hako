@@ -505,7 +505,7 @@ pub struct JarvisSettings {
     /// 0..=1: higher wakes more easily.
     #[serde(default = "default_sensitivity")]
     pub sensitivity: f32,
-    /// Ignore the wake word while a fullscreen window has focus.
+    /// Legacy request to pause in fullscreen. Unsupported: wake listening stays off.
     #[serde(default)]
     pub pause_when_fullscreen: bool,
     /// Search URL for "search for ..." (`{q}` is replaced).
@@ -752,6 +752,12 @@ impl VoiceFile {
         in_range("maximum length", self.advanced.max_seconds, MAX_RECORDING_S)?;
         if let Some(s) = self.advanced.unload_after_s {
             in_range("unload after", s, (0, 86_400))?;
+        }
+        if self.enabled && self.jarvis.enabled && self.jarvis.pause_when_fullscreen {
+            return Err(
+                "Jarvis: pausing in fullscreen is not supported; turn off Pause in fullscreen apps"
+                    .into(),
+            );
         }
         let w = self.jarvis.wake_word.trim();
         if w.is_empty() || w.len() > 32 || w.split_whitespace().count() > 3 {
@@ -1051,6 +1057,9 @@ pub struct OutputCheck {
 pub struct VoiceState {
     pub file: VoiceFile,
     pub engine: EngineStatus,
+    /// Newest dictation, for matching partials while older jobs finish.
+    #[serde(default)]
+    pub active_session: Option<u64>,
     /// The model is in memory (worker running with it loaded).
     #[serde(default)]
     pub loaded: Option<ModelCaps>,
@@ -1305,8 +1314,8 @@ pub mod text {
     /// The part of streaming `committed` text that is safe to output now:
     /// up to and including the last whitespace (a word may still grow).
     pub fn settled(committed: &str) -> &str {
-        match committed.rfind(char::is_whitespace) {
-            Some(i) => &committed[..=i],
+        match committed.rmatch_indices(char::is_whitespace).next() {
+            Some((i, space)) => &committed[..i + space.len()],
             None => "",
         }
     }
@@ -1316,33 +1325,32 @@ pub mod text {
     /// punctuation; the words of `final_text` past the matched ones are
     /// returned (with a leading space when needed).
     pub fn remaining(typed: &str, final_text: &str) -> String {
-        let typed_words: Vec<String> = typed.split_whitespace().map(norm).collect();
-        let final_words: Vec<&str> = final_text.split_whitespace().collect();
-        let mut i = 0;
-        for tw in &typed_words {
-            if tw.is_empty() {
-                continue;
-            }
-            // Advance in final to the first word equal to tw (skipping
-            // words that normalise to nothing).
-            while i < final_words.len() && norm(final_words[i]).is_empty() {
-                i += 1;
-            }
-            if i < final_words.len() && norm(final_words[i]) == *tw {
-                i += 1;
-            } else {
-                // Diverged: keep what was matched so far.
-                break;
+        // Consume matched words, keeping the original separators (including
+        // spoken line and paragraph breaks) in the untyped suffix.
+        let mut rest = final_text;
+        let mut words = final_text.split_whitespace();
+        'matching: for tw in typed.split_whitespace().map(norm).filter(|w| !w.is_empty()) {
+            for word in words.by_ref() {
+                let fw = norm(word);
+                if !fw.is_empty() && fw != tw {
+                    break 'matching;
+                }
+                rest = &rest.trim_start()[word.len()..];
+                if !fw.is_empty() {
+                    break;
+                }
             }
         }
-        let rest = final_words[i.min(final_words.len())..].join(" ");
-        if rest.is_empty() {
-            return rest;
-        }
-        if typed.is_empty() || typed.ends_with(char::is_whitespace) {
-            rest
-        } else {
+        let trailing = &typed[typed.trim_end().len()..];
+        let rest = rest.strip_prefix(trailing).unwrap_or(rest);
+        if !typed.is_empty()
+            && trailing.is_empty()
+            && !rest.is_empty()
+            && !rest.starts_with(char::is_whitespace)
+        {
             format!(" {rest}")
+        } else {
+            rest.to_string()
         }
     }
 
@@ -1514,6 +1522,21 @@ pub mod text {
             assert_eq!(settled("hello wor"), "hello ");
             assert_eq!(settled("hello"), "");
             assert_eq!(settled("a b "), "a b ");
+            assert_eq!(settled("a\u{3000}b"), "a\u{3000}");
+        }
+
+        #[test]
+        fn remaining_preserves_spoken_breaks_without_repeating_them() {
+            let settings = TextSettings {
+                spoken_punctuation: true,
+                ..Default::default()
+            };
+            let fin = process("Hello new paragraph there new line", &settings, None);
+            assert_eq!(remaining("", &fin), "Hello\n\nthere\n");
+            assert_eq!(remaining("hello", &fin), "\n\nthere\n");
+            assert_eq!(remaining("hello\n", &fin), "\nthere\n");
+            assert_eq!(remaining("hello\n\n", &fin), "there\n");
+            assert_eq!(remaining(&fin, &fin), "");
         }
 
         #[test]
@@ -1595,6 +1618,19 @@ mod tests {
         // A file with only a version parses (every section has defaults).
         let min: VoiceFile = toml::from_str("version = 1").unwrap();
         assert_eq!(min, f);
+    }
+
+    #[test]
+    fn unsupported_fullscreen_pause_cannot_arm_the_wake_word() {
+        let mut f = VoiceFile {
+            enabled: true,
+            ..Default::default()
+        };
+        f.jarvis.enabled = true;
+        f.jarvis.pause_when_fullscreen = true;
+        assert!(f.validate().unwrap_err().contains("fullscreen"));
+        f.jarvis.enabled = false;
+        f.validate().unwrap();
     }
 
     #[test]

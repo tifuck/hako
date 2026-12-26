@@ -9,8 +9,8 @@ use crate::UiCommand;
 use egui::{pos2, vec2, Color32, Rect, Sense, Stroke, Ui};
 use hako_core::hotkey::{HotkeyAction, HotkeyBinding, HotkeyOp, HotkeyScope};
 use hako_core::remap::{
-    clamp_interval, CaptureRole, EvdevKey, MacroRepeat, MacroStep, RemapBinding, RemapMode,
-    MAX_INTERVAL_MS, MAX_MACRO_STEPS, MIN_INTERVAL_MS,
+    clamp_interval, CaptureRole, ClearRemapParams, EvdevKey, MacroRepeat, MacroStep, RemapBinding,
+    RemapMode, MAX_INTERVAL_MS, MAX_MACRO_STEPS, MIN_INTERVAL_MS,
 };
 
 /// Local edit state for one source. Server truth is re-adopted whenever the
@@ -132,15 +132,12 @@ pub(super) fn append_key(ctx: &egui::Context, cx: &Cx, source: EvdevKey, key: Ev
     store(ctx, cx, source, draft);
 }
 
-/// Sends the draft if it is a valid binding; returns whether it did.
-pub(super) fn apply(cx: &mut Cx, draft: &mut Draft, source: EvdevKey) -> bool {
-    if let Some(binding) = draft.binding(source) {
-        draft.pending = false;
+/// Sends the draft if it is a valid binding.
+pub(super) fn apply(cx: &mut Cx, draft: &mut Draft, source: EvdevKey) {
+    let binding = draft.binding(source);
+    draft.pending = binding.is_none();
+    if let Some(binding) = binding {
         cx.set(binding);
-        true
-    } else {
-        draft.pending = true;
-        false
     }
 }
 
@@ -336,6 +333,12 @@ pub(super) fn panel(ui: &mut Ui, cx: &mut Cx, selected: &mut Option<EvdevKey>) {
     let bound = cx.binding(source).cloned();
     let mut draft = load(ui.ctx(), cx, source);
 
+    // A queued save can fail or be overtaken by another edit. Only the
+    // matching daemon snapshot acknowledges the current macro.
+    if draft.steps_dirty && draft.mode == Some(RemapMode::Macro) {
+        draft.steps_dirty = draft.unchecked(source) != bound;
+        draft.seen.clone_from(&bound);
+    }
     if draft.seen != bound {
         // A capture created/changed the binding: keep a mode the user picked first.
         let wanted = draft.pending.then_some(draft.mode).flatten();
@@ -538,16 +541,12 @@ fn hotkey_panel(ui: &mut Ui, cx: &mut Cx, source: EvdevKey) {
                 };
                 let id = b.id.clone();
                 // The key does one thing: the hotkey replaces its remap.
-                if cx
-                    .hotkeys
-                    .send(&id, vec![HotkeyOp::Set { binding: b }], cx.out)
-                    && remapped
-                {
-                    cx.out.push(UiCommand::ClearRemap {
-                        device_id: cx.d.id.clone(),
-                        source,
-                    });
-                }
+                let clear = remapped.then(|| ClearRemapParams {
+                    device_id: cx.d.id.clone(),
+                    source,
+                });
+                cx.hotkeys
+                    .send_with_clear(&id, vec![HotkeyOp::Set { binding: b }], clear, cx.out);
             }
         }
         hotkeys::action_picker(ui, "bind_hotkey_action", None, &mut action);

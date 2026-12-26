@@ -274,6 +274,7 @@ pub struct RemapCaptured {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RemapFile {
+    #[serde(deserialize_with = "crate::config::read_v1")]
     pub version: u32,
     #[serde(default)]
     pub bindings: Vec<RemapBinding>,

@@ -60,6 +60,14 @@ const DPI_FALLBACK: (u16, u16, u16) = (100, 25600, 50);
 /// in a write (OpenLogi x2202 `Lod`, Solaar #3372).
 const LOD_CHOICES: [(u8, &str); 3] = [(1, "Low"), (2, "Medium"), (3, "High")];
 
+/// Keep both live axes (including a linked Y of zero); the DPI slider only knows X.
+fn lod_params(r: &[u8; 20], lod: u8) -> Result<[u8; 6]> {
+    if u16::from_be_bytes([r[5], r[6]]) < 50 {
+        bail!("current DPI unknown");
+    }
+    Ok([0, r[5], r[6], r[9], r[10], lod])
+}
+
 /// How the adapter reaches the device.
 #[derive(Clone, Copy)]
 pub enum Link {
@@ -325,37 +333,28 @@ impl HidppAdapter {
     /// ROOT GetProtocolVersion; an offline device gets an error from its receiver.
     fn ping(&mut self) -> bool {
         self.last_ping = Instant::now();
-        if !self.still_paired() {
-            warn!(
-                "{}: slot {} no longer holds this device; releasing it",
-                self.name, self.index
-            );
-            self.dev = None;
+        if let Err(e) = self.check_pairing() {
+            warn!("{}: {e:#}; releasing it", self.name);
             self.online = false;
-            self.last_error = Some(format!(
-                "no longer paired to receiver slot {} (unpaired or replaced)",
-                self.index
-            ));
+            self.last_error = Some(format!("{e:#}"));
             return false;
         }
         self.call(0x00, 0x01, &[0x00, 0x00, 0x88]).is_ok()
     }
 
-    /// Receiver slots: false once the pairing register names another device
-    /// or none. A failed read (receiver busy) proves nothing, so it passes.
-    fn still_paired(&mut self) -> bool {
-        let (index, wireless, events) = (self.index, self.feat.wireless, &mut self.events);
-        let (Some((bolt, short)), Some(dev)) = (self.pairing, self.dev.as_mut()) else {
-            return true;
+    fn check_pairing(&mut self) -> Result<()> {
+        let Some((bolt, short)) = self.pairing else {
+            return Ok(());
         };
-        let sub = hidpp::pairing_sub(bolt, index);
-        let keep = &mut |f: &[u8]| events.extend(hidpp::parse_event(f, index, wireless));
-        match hidpp::read_long_register(dev, hidpp::REG_RECEIVER_INFO, sub, short, keep) {
-            Ok(r) => {
-                hidpp::parse_pairing(bolt, &r).map(|(wpid, _)| wpid) == Some(self.id.product_id)
-            }
-            Err(_) => true,
-        }
+        let (index, wireless, events) = (self.index, self.feat.wireless, &mut self.events);
+        hidpp::check_pairing(
+            &mut self.dev,
+            index,
+            bolt,
+            short,
+            self.id.product_id,
+            &mut |f| events.extend(hidpp::parse_event(f, index, wireless)),
+        )
     }
 
     fn link_up(&mut self) {
@@ -387,6 +386,12 @@ impl HidppAdapter {
             crate::drivers::sanitize_saved(&mut self.settings, &controls);
         }
         self.sync();
+        // Probing may have taken seconds since the ping.
+        if let Err(e) = self.check_pairing() {
+            self.last_error = Some(format!("{e:#}"));
+            self.online = false;
+            return;
+        }
         // Host-mode DPI / rate are volatile: put back what the user chose.
         let restore = [
             (SettingKey::LiftOffDistance, self.lod_settable),
@@ -777,11 +782,14 @@ impl HidppAdapter {
 
     /// 0x2202 has no LOD-only write: re-send the current DPI with the new LOD.
     fn set_lod(&mut self, lod: u8) -> Result<()> {
-        let dpi = get_setting(&self.settings, SettingKey::Dpi)
-            .and_then(|v| v.as_int())
-            .context("current DPI unknown")? as u16;
-        let old = self.lod.replace(lod);
-        self.set_dpi(dpi).inspect_err(|_| self.lod = old)?;
+        let Some((idx, true)) = self.feat.dpi else {
+            bail!("no extended DPI feature")
+        };
+        let current = self.call(idx, 0x05, &[0x00])?;
+        let params = lod_params(&current, lod)?;
+        self.ensure_host_mode()?;
+        self.call(idx, 0x06, &params)?;
+        self.lod = Some(lod);
         merge_setting(
             &mut self.settings,
             SettingKey::LiftOffDistance,
@@ -1034,6 +1042,7 @@ impl DeviceAdapter for HidppAdapter {
         if !self.online {
             bail!("{} is asleep or switched off", self.name);
         }
+        self.check_pairing()?;
         let before = self.settings.clone();
         merge_setting(&mut self.settings, key, value.clone());
         let n = value.as_int().unwrap_or(0);
@@ -1134,6 +1143,7 @@ impl DeviceAdapter for HidppAdapter {
             return Ok(());
         }
         if !self.probed && self.last_probe.elapsed() >= PROBE_RETRY {
+            self.check_pairing()?;
             info!("{}: retrying the incomplete probe", self.name);
             self.link_up();
             return Ok(());
@@ -1197,6 +1207,14 @@ mod tests {
         let mut f = Features::default();
         f.note(hidpp::FEAT_EQUALIZER, 6, 1);
         assert_eq!(f.equalizer, Some(6));
+    }
+
+    #[test]
+    fn lift_off_edits_preserve_independent_axis_dpi() {
+        let mut r = [0; 20];
+        assert!(lod_params(&r, 3).is_err());
+        r[5..11].copy_from_slice(&[3, 32, 0, 0, 6, 64]);
+        assert_eq!(lod_params(&r, 3).unwrap(), [0, 3, 32, 6, 64, 3]);
     }
 
     #[test]

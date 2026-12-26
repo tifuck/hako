@@ -54,9 +54,37 @@ use crate::drivers::{DeviceAdapter, DriverCtx, Fallback, Model, Opened};
 use crate::hid::{enumerate_hidraw, HidDeviceInfo, HidrawDevice, BUS_USB};
 use anyhow::{Context, Result};
 use device::{HidppAdapter, Link, VID};
+use hako_core::catalog::SettingKey;
 use hako_core::device::DeviceKind;
 use std::path::Path;
 use tracing::{debug, warn};
+
+/// Try each saved control even if an earlier write failed. The snapshot
+/// must distinguish the requested values from a successful restore.
+fn restore_headset(
+    name: &str,
+    keys: &[SettingKey],
+    mut restore: impl FnMut(SettingKey) -> Result<()>,
+) -> Option<String> {
+    let mut errors = Vec::new();
+    for &key in keys {
+        // These are idempotent volatile settings. Retry a transient transport
+        // failure once, never a device rejection or a malformed reply.
+        let result = restore(key).or_else(|e| {
+            use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+            match e.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
+                Some(Interrupted | TimedOut | WouldBlock) => restore(key),
+                _ => Err(e),
+            }
+        });
+        if let Err(e) = result {
+            let message = format!("restore {}: {e:#}", key.as_str());
+            warn!("{name}: {message}");
+            errors.push(message);
+        }
+    }
+    (!errors.is_empty()).then(|| errors.join("; "))
+}
 
 const BOLT: u16 = 0xc548;
 /// 27 MHz receiver: no pairing registers (Solaar reads its devices from udev).
@@ -925,6 +953,43 @@ fn slot_held(open: &[hako_core::device::DeviceId], slot: u8) -> bool {
 mod tests {
     use super::*;
     use hako_core::device::DeviceId;
+
+    #[test]
+    fn transient_headset_restore_failures_get_one_retry() {
+        for succeeds in [true, false] {
+            let mut attempts = 0;
+            let error = restore_headset("test", &[SettingKey::MicSideTone], |_| {
+                attempts += 1;
+                if succeeds && attempts == 2 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+                }
+            });
+            assert_eq!(attempts, 2);
+            assert_eq!(error.is_none(), succeeds);
+        }
+    }
+
+    #[test]
+    fn headset_restore_keeps_failures_across_later_successes() {
+        use SettingKey::*;
+        let keys = [MicSideTone, VoicePrompts, MicRotateToMute];
+        let mut attempted = Vec::new();
+        let error = restore_headset("test", &keys, |key| {
+            attempted.push(key);
+            if key != VoicePrompts {
+                anyhow::bail!("timeout");
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(attempted, keys);
+        assert!(error.contains(MicSideTone.as_str()));
+        assert!(error.contains(MicRotateToMute.as_str()));
+        assert!(!error.contains(VoicePrompts.as_str()));
+        assert!(restore_headset("test", &keys, |_| Ok(())).is_none());
+    }
 
     /// Features the generic adapter turns into a control or a battery.
     const USED: &[u16] = &[

@@ -220,7 +220,10 @@ impl HidrawDevice {
             )
         };
         if ret < 0 {
-            bail!("HIDIOCSFEATURE: {}", std::io::Error::last_os_error());
+            let error = std::io::Error::last_os_error();
+            return Err(
+                std::io::Error::new(error.kind(), format!("HIDIOCSFEATURE: {error}")).into(),
+            );
         }
         Ok(())
     }

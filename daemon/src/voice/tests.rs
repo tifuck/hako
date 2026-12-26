@@ -19,8 +19,10 @@ struct Log {
     active: Vec<bool>,
     jarvis_active: Vec<bool>,
     recording: Vec<bool>,
+    jarvis_ended: usize,
     runner: Vec<RunnerIn>,
     mic_muted: bool,
+    capture_failed: bool,
 }
 
 type Shared = Arc<Mutex<Log>>;
@@ -60,7 +62,7 @@ struct FakeCapture(Shared);
 
 impl Capture for FakeCapture {
     fn failed(&self) -> bool {
-        false
+        lock(&self.0).capture_failed
     }
 }
 
@@ -117,6 +119,9 @@ impl Backend for Fake {
     }
     fn recording(&mut self, on: bool) {
         lock(&self.log).recording.push(on);
+    }
+    fn jarvis_ended(&mut self) {
+        lock(&self.log).jarvis_ended += 1;
     }
     fn detect_layout(&mut self) -> String {
         "us".into()
@@ -556,6 +561,58 @@ fn cancel_outputs_nothing_and_tells_the_worker() {
 }
 
 #[test]
+fn a_failed_mic_cancels_the_worker_before_the_next_begin() {
+    let mut t = setup("mic-failure", |_| {}, None);
+    t.start(0);
+    t.worker(WorkerOut::Loaded { caps: caps(false) }, 10);
+    t.take_worker();
+    lock(&t.log).capture_failed = true;
+    t.m.tick(t.at(50));
+    assert_eq!(lock(&t.log).open, 0);
+    lock(&t.log).capture_failed = false;
+    t.start(100);
+    assert!(matches!(
+        msgs(&t.take_worker())[..],
+        [
+            WorkerIn::Cancel { session: 1 },
+            WorkerIn::Begin { session: 2, .. }
+        ]
+    ));
+}
+
+#[test]
+fn history_requires_consent_at_start_and_at_completion() {
+    let mut t = setup("consent", |f| f.history.keep_audio = true, None);
+    let mut finish = |session, keep, keep_audio| {
+        t.start(0);
+        if session == 1 {
+            t.worker(WorkerOut::Loaded { caps: caps(false) }, 10);
+        }
+        t.pcm(5000, 100);
+        t.stop(200);
+        let history = hako_core::voice::HistorySettings { keep, keep_audio };
+        t.m.patch(&[VoiceOp::SetHistory { history }], t.at(250))
+            .unwrap();
+        t.worker(
+            WorkerOut::Final {
+                session,
+                text: format!("take {session}"),
+                language: None,
+            },
+            300,
+        );
+        t.m.history.load().unwrap()
+    };
+    assert!(finish(1, 5, false)[0].audio.is_none());
+    let entries = finish(2, 1, true);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].text, "take 2");
+    assert!(entries[0].audio.is_none());
+    assert!(finish(3, 0, false).is_empty());
+    assert!(finish(4, 5, true).is_empty());
+}
+
+#[test]
 fn a_model_that_never_loads_fails_its_session() {
     let mut t = setup("load-timeout", |_| {}, None);
     t.start(0);
@@ -930,6 +987,61 @@ impl T {
 }
 
 #[test]
+fn reload_error_aborts_capture_and_recovers_with_the_same_settings() {
+    let mut t = jarvis("reload-active", |f| {
+        f.advanced.mute_while_recording = true;
+        f.advanced.always_on_mic = true;
+    });
+    let path = hako_core::voice::voice_path(&t.m.paths);
+    let good = std::fs::read_to_string(&path).unwrap();
+    t.start(0);
+    t.worker(WorkerOut::Loaded { caps: caps(true) }, 10);
+    let gen = t.m.worker_gen;
+    t.m.tick(t.at(200));
+    assert_eq!(lock(&t.log).open, 2);
+    std::fs::write(&path, "invalid =").unwrap();
+    t.m.tick(t.at(2500));
+    assert_eq!(t.engine(), EngineStatus::Off);
+    assert!(t.m.sessions.is_empty());
+    assert_eq!(lock(&t.log).open, 0);
+    assert_eq!(lock(&t.log).mute, [true, false]);
+    assert_eq!(lock(&t.log).cancelled, [None]);
+    let result = WorkerOut::Final {
+        session: 1,
+        text: "discard".into(),
+        language: None,
+    };
+    t.m.handle(Ev::Worker(gen, Some(result)), t.at(2600));
+    assert!(t.texts().is_empty());
+    assert!(t.m.entries.is_empty());
+    std::fs::write(&path, good).unwrap();
+    t.m.tick(t.at(5000));
+    assert_eq!(t.engine(), EngineStatus::Idle);
+    assert_eq!(t.m.wake.listening, Some(true));
+    t.start(5100);
+    assert!(t.m.recording().is_some());
+}
+
+#[test]
+fn unsupported_fullscreen_pause_never_listens_on_legacy_settings() {
+    let mut t = jarvis("fullscreen", |_| {});
+    let path = hako_core::voice::voice_path(&t.m.paths);
+    let good = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        good.replace(
+            "pause_when_fullscreen = false",
+            "pause_when_fullscreen = true",
+        ),
+    )
+    .unwrap();
+    t.m.tick(t.at(2500));
+    assert_eq!(t.m.wake.listening, Some(false));
+    assert_eq!(lock(&t.log).open, 0);
+    assert!(t.m.problems().iter().any(|p| p.contains("fullscreen")));
+}
+
+#[test]
 fn jarvis_listens_with_its_own_capture_and_worker() {
     let mut t = jarvis("j-listen", |f| f.jarvis.wake_word = "Hey Computer".into());
     {
@@ -1092,6 +1204,20 @@ fn wakes_are_ignored_while_the_mic_is_muted_or_a_take_runs() {
 }
 
 #[test]
+fn push_timeout_and_interruption_release_the_hotkey_latch() {
+    let mut t = setup("push-latch", |f| f.jarvis.enabled = true, None);
+    t.trigger(HotkeyAction::JarvisListen, HotkeyEdge::Start, 0);
+    t.m.tick(t.at(31_000));
+    assert_eq!(lock(&t.log).jarvis_ended, 1);
+    t.trigger(HotkeyAction::JarvisListen, HotkeyEdge::Start, 32_000);
+    assert_eq!(t.m.wake.ear.taking(), Some(Listen::Push));
+    t.start(33_000);
+    assert_eq!(lock(&t.log).jarvis_ended, 2);
+    t.trigger(HotkeyAction::JarvisListen, HotkeyEdge::Start, 34_000);
+    assert_eq!(lock(&t.log).jarvis_ended, 3);
+}
+
+#[test]
 fn push_to_command_and_what_the_runner_asks_for() {
     // No wake-word model: push-to-command still works.
     let mut t = setup("j-push", |f| f.jarvis.enabled = true, None);
@@ -1130,8 +1256,23 @@ fn push_to_command_and_what_the_runner_asks_for() {
     assert!(t.m.recording().is_none(), "the hotkey stopped it");
 
     // A confirmation listens again without the wake word.
-    t.m.handle(Ev::Jarvis(JarvisOut::Confirm), t.at(4000));
-    assert_eq!(t.m.wake.ear.taking(), Some(Listen::Confirm));
+    t.m.handle(Ev::Jarvis(JarvisOut::Confirm(7)), t.at(4000));
+    assert_eq!(t.m.wake.ear.taking(), Some(Listen::Confirm(7)));
+    t.m.handle(Ev::Jarvis(JarvisOut::Confirm(8)), t.at(4100));
+    assert!(t.runner().last().unwrap().starts_with("Confirm(8) failed"));
+    t.trigger(HotkeyAction::JarvisListen, HotkeyEdge::Start, 4200);
+    assert_eq!(t.m.wake.ear.taking(), Some(Listen::Confirm(7)));
+    t.m.tick(t.at(10100));
+    let session = t.m.next_session - 1;
+    t.worker(
+        WorkerOut::Final {
+            session,
+            text: "yes".into(),
+            language: None,
+        },
+        10200,
+    );
+    assert_eq!(t.runner().last().unwrap(), "Confirm(7): yes");
 }
 
 #[test]

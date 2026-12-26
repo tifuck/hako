@@ -941,6 +941,7 @@ impl Shared {
                         key: s.key.clone(),
                         jitter_ms: DEFAULT_JITTER_MS,
                         address: Some(s.addr),
+                        extra: Default::default(),
                     })
                 });
                 match saved {
@@ -976,8 +977,8 @@ impl Shared {
             .filter(|l| l.key != s.key)
             .and_then(|l| inner.sessions.get(&l.key))
             .map(|e| e.session.name.clone());
-        let Some(entry) = inner
-            .sessions
+        let Inner { sessions, file, .. } = &mut *inner;
+        let Some(entry) = sessions
             .get_mut(&s.key)
             .filter(|e| Arc::ptr_eq(&e.session, s) && taken.is_none())
         else {
@@ -995,7 +996,12 @@ impl Shared {
                 None => gone(),
             });
         };
-        let old = links.insert(s.addr, link);
+        let old = install_link(&mut links, s.addr, file, &s.key, |jitter| {
+            if let Some(port) = &link.port {
+                port.set_jitter(jitter);
+            }
+            link
+        });
         drop(links);
         entry.stage = Stage::Live;
         entry.fresh = fresh;
@@ -1011,20 +1017,12 @@ impl Shared {
 
     /// `s`'s nodes and audio route.
     fn open_link(&self, s: &Session) -> Result<Arc<Link>, PatchError> {
-        let (jitter, udp) = {
-            let inner = lock(&self.inner);
-            let live = inner
-                .live
-                .as_ref()
-                .ok_or_else(|| PatchError::Invalid("Network was turned off".into()))?;
-            let jitter = inner
-                .file
-                .peers
-                .iter()
-                .find(|p| p.key == s.key)
-                .map_or(DEFAULT_JITTER_MS, |p| p.jitter_ms);
-            (jitter, live.udp.clone())
-        };
+        let udp = lock(&self.inner)
+            .live
+            .as_ref()
+            .ok_or_else(|| PatchError::Invalid("Network was turned off".into()))?
+            .udp
+            .clone();
         let port = match &self.audio {
             Some(audio) => Some(
                 lock(audio)
@@ -1032,7 +1030,7 @@ impl Shared {
                         &send_node(&s.id),
                         &recv_node(&s.id),
                         &s.name,
-                        jitter,
+                        DEFAULT_JITTER_MS,
                         send_fn(s.cipher.clone(), Arc::downgrade(&udp), s.addr),
                     )
                     .map_err(|e| PatchError::Invalid(format!("{}: {e}", s.name)))?,
@@ -1622,6 +1620,23 @@ fn register(
         },
     );
     Ok(())
+}
+
+/// Read jitter and publish the route together under `inner` and `links`.
+/// An edit during node creation is in the file; a later one sees the route.
+fn install_link<T>(
+    links: &mut HashMap<SocketAddr, T>,
+    addr: SocketAddr,
+    file: &NetFile,
+    key: &str,
+    finish: impl FnOnce(u32) -> T,
+) -> Option<T> {
+    let jitter = file
+        .peers
+        .iter()
+        .find(|p| p.key == key)
+        .map_or(DEFAULT_JITTER_MS, |p| p.jitter_ms);
+    links.insert(addr, finish(jitter))
 }
 
 /// Paired machines to dial now: not connected or being dialled, due (see
@@ -2458,6 +2473,27 @@ mod tests {
     }
 
     #[test]
+    fn a_reconnecting_link_uses_jitter_edited_while_its_nodes_opened() {
+        let key = "ab".repeat(32);
+        let id = peer_id(&key);
+        let addr = "10.0.0.3:47821".parse().unwrap();
+        let mut file = NetFile::default();
+        file.trust(Peer {
+            id: id.clone(),
+            name: "Peer".into(),
+            key: key.clone(),
+            jitter_ms: 40,
+            address: Some(addr),
+            extra: Default::default(),
+        })
+        .unwrap();
+        let mut links = HashMap::new();
+        file.apply(&NetOp::SetJitter { id, jitter_ms: 20 }).unwrap();
+        install_link(&mut links, addr, &file, &key, |jitter| jitter);
+        assert_eq!(links[&addr], 20);
+    }
+
+    #[test]
     fn go_live_pins_only_a_live_session_and_a_reconnect_never_pins() {
         let (net, paths, _) = machine("golive");
         turn_on(&net);
@@ -2497,6 +2533,7 @@ mod tests {
                     key: s.key.clone(),
                     jitter_ms: DEFAULT_JITTER_MS,
                     address: Some(s.addr),
+                    extra: Default::default(),
                 })
             })
             .unwrap();
@@ -2539,6 +2576,7 @@ mod tests {
                     key: key.clone(),
                     jitter_ms: DEFAULT_JITTER_MS,
                     address: None,
+                    extra: Default::default(),
                 })
             })
             .unwrap();
@@ -2894,6 +2932,7 @@ mod tests {
             key: known.clone(),
             jitter_ms: DEFAULT_JITTER_MS,
             address: None,
+            extra: Default::default(),
         });
         let ip = |n: u8| IpAddr::from([10, 0, 0, n]);
         inner.revealed = vec![Instant::now(); MAX_REVEALS];
@@ -3196,6 +3235,7 @@ mod tests {
             key: key.clone(),
             jitter_ms: DEFAULT_JITTER_MS,
             address: Some("10.0.0.3:47821".parse().unwrap()),
+            extra: Default::default(),
         });
         let beacon: SocketAddr = "10.0.0.9:47821".parse().unwrap();
         let verified: SocketAddr = "10.0.0.2:47821".parse().unwrap();
@@ -3279,6 +3319,7 @@ mod tests {
             key: key.clone(),
             jitter_ms: DEFAULT_JITTER_MS,
             address: Some("10.0.0.3:47821".parse().unwrap()),
+            extra: Default::default(),
         });
         let now = Instant::now();
         assert!(reconnects(&mut inner, now).is_empty(), "the lower id dials");

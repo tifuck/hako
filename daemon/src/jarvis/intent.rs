@@ -20,7 +20,7 @@ pub fn parse(text: &str, ctx: &Context) -> Option<Action> {
     if w.is_empty() {
         return None;
     }
-    user(&w, ctx.commands).or_else(|| builtin(&w, ctx))
+    user(&w, ctx.commands).ok()?.or_else(|| builtin(&w, ctx))
 }
 
 // ---------------------------------------------------------------------------
@@ -92,7 +92,7 @@ impl<'a> Words<'a> {
             end -= 1;
         }
         w.truncate(end);
-        spans.truncate(end);
+        // Keep the original end for literal payloads ("type I love you").
         w.drain(..lead);
         spans.drain(..lead);
         Self { raw, w, spans }
@@ -112,7 +112,7 @@ impl<'a> Words<'a> {
 
     /// The original text of words `from..to`.
     fn text(&self, from: usize, to: usize) -> String {
-        if from >= to || to > self.len() {
+        if from >= to || to > self.spans.len() {
             return String::new();
         }
         self.raw[self.spans[from].0..self.spans[to - 1].1]
@@ -123,6 +123,10 @@ impl<'a> Words<'a> {
 
     fn rest(&self, from: usize) -> String {
         self.text(from, self.len())
+    }
+
+    fn literal(&self, from: usize) -> String {
+        self.text(from, self.spans.len())
     }
 
     /// The words start with `phrase`: how many words it took.
@@ -386,36 +390,43 @@ fn split_phrase(phrase: &str) -> (Vec<String>, bool, Vec<String>) {
     }
 }
 
-fn user(w: &Words, commands: &[UserCommand]) -> Option<Action> {
-    // (words matched, index, slot); more matched words wins.
-    let mut best: Option<(usize, usize, Option<String>)> = None;
+/// Prefer exact words, then more fixed words. A tie between distinct
+/// actions is ambiguous, not an invitation to try the built-in grammar.
+fn user(w: &Words, commands: &[UserCommand]) -> Result<Option<Action>, ()> {
+    let mut best = None;
+    let mut ambiguous = false;
     for (index, c) in commands.iter().enumerate() {
         for phrase in &c.say {
             let (pre, slot, post) = split_phrase(phrase);
             let fixed = pre.len() + post.len();
-            let found = if slot {
-                (w.len() > fixed
-                    && w.w[..pre.len()]
-                        .iter()
-                        .zip(&pre)
-                        .all(|(h, p)| word_eq(h, p))
-                    && w.w[w.len() - post.len()..]
-                        .iter()
-                        .zip(&post)
-                        .all(|(h, p)| word_eq(h, p)))
-                .then(|| Some(w.text(pre.len(), w.len() - post.len())))
-            } else {
-                (fixed > 0 && w.len() == fixed && w.w.iter().zip(&pre).all(|(h, p)| word_eq(h, p)))
-                    .then_some(None)
+            if (slot && w.len() <= fixed) || (!slot && w.len() != fixed) {
+                continue;
+            }
+            let end = w.len() - post.len();
+            let mut pairs = w.w.iter().zip(&pre).chain(w.w[end..].iter().zip(&post));
+            let exact = pairs.clone().all(|(h, p)| h == p);
+            if !exact && !pairs.all(|(h, p)| word_eq(h, p)) {
+                continue;
+            }
+            let score = (exact && fixed > 0, fixed);
+            let action = Action::User {
+                index,
+                slot: slot.then(|| w.text(pre.len(), end)),
             };
-            if let Some(slot) = found {
-                if best.as_ref().is_none_or(|(n, ..)| fixed > *n) {
-                    best = Some((fixed, index, slot));
+            match &best {
+                Some((s, a)) if *s == score => ambiguous |= *a != action,
+                Some((s, _)) if *s > score => {}
+                _ => {
+                    best = Some((score, action));
+                    ambiguous = false;
                 }
             }
         }
     }
-    best.map(|(_, index, slot)| Action::User { index, slot })
+    if ambiguous {
+        return Err(());
+    }
+    Ok(best.map(|(_, action)| action))
 }
 
 // ---------------------------------------------------------------------------
@@ -439,9 +450,9 @@ const MEDIA_NOUNS: &[&str] = &[
 ];
 
 fn builtin(w: &Words, ctx: &Context) -> Option<Action> {
-    timer(w)
-        .or_else(|| search(w))
+    search(w)
         .or_else(|| typing(w))
+        .or_else(|| timer(w))
         .or_else(|| dictate(w))
         .or_else(|| profile(w, ctx))
         .or_else(|| open(w))
@@ -492,13 +503,13 @@ fn search(w: &Words) -> Option<Action> {
         "look up",
     ];
     let n = verbs.iter().find_map(|v| w.starts(0, v))?;
-    let query = w.rest(n);
+    let query = w.literal(n);
     (!query.is_empty()).then_some(Action::Search { query })
 }
 
 fn typing(w: &Words) -> Option<Action> {
     let n = w.starts(0, "type")?;
-    let text = w.rest(n);
+    let text = w.literal(n);
     (!text.is_empty()).then_some(Action::Type { text })
 }
 
@@ -1177,6 +1188,65 @@ mod tests {
         for (text, want) in table {
             assert_eq!(ctx_parse(text), Some(want), "{text:?}");
         }
+    }
+
+    #[test]
+    fn literal_arguments_are_not_politeness_or_timers() {
+        assert_eq!(
+            ctx_parse("please type I love you"),
+            Some(Action::Type {
+                text: "I love you".into()
+            })
+        );
+        assert_eq!(
+            ctx_parse("type thanks"),
+            Some(Action::Type {
+                text: "thanks".into()
+            })
+        );
+        assert_eq!(
+            ctx_parse("search for a 5 minute timer"),
+            Some(Action::Search {
+                query: "a 5 minute timer".into()
+            })
+        );
+        assert_eq!(
+            ctx_parse("type timer 5 minutes now"),
+            Some(Action::Type {
+                text: "timer 5 minutes now".into()
+            })
+        );
+    }
+
+    #[test]
+    fn exact_user_commands_win_and_ambiguous_matches_do_nothing() {
+        let cmd = |phrase: &str| UserCommand {
+            say: vec![phrase.into()],
+            action: UserAction::Type {
+                text: phrase.into(),
+            },
+            confirm: false,
+        };
+        let commands = [cmd("start stream"), cmd("start steam")];
+        let ctx = Context {
+            commands: &commands,
+            ..Default::default()
+        };
+        assert_eq!(parse("start steam", &ctx), Some(user(1, None)));
+        assert_eq!(parse("start stream", &ctx), Some(user(0, None)));
+        assert_eq!(parse("start steem", &ctx), Some(user(1, None)));
+        assert_eq!(parse("start stteam", &ctx), None);
+        let commands = [cmd("start steam"), cmd("start steam")];
+        assert_eq!(
+            parse(
+                "start steam",
+                &Context {
+                    commands: &commands,
+                    ..ctx
+                }
+            ),
+            None
+        );
     }
 
     #[test]

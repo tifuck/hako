@@ -394,6 +394,14 @@ fn defaults(s: &mut SettingsMap) {
     }
 }
 
+/// Direction choices depend on the effect. Resolve them the same way on a
+/// live switch and on reconnect, before building or saving the look.
+fn normalize(family: Family, pid: u16, settings: &mut SettingsMap) {
+    let known = controls(family, pid, &Look::new(family, settings));
+    crate::drivers::sanitize_saved(settings, &known);
+    defaults(settings);
+}
+
 /// Effect -> Brightness -> Direction -> Speed -> Color, irrelevant ones hidden.
 fn controls(family: Family, pid: u16, look: &Look) -> Vec<SettingMeta> {
     use SettingKey as K;
@@ -471,9 +479,7 @@ fn open(pid: u16, ctx: &DriverCtx) -> Opened {
         hako_core::config::load_device_settings(&ctx.paths, VID, model.product_ids[0])?;
     // Only a look the user chose is restored; a fresh device keeps its own.
     let restore = get_setting(&settings, SettingKey::Effect).is_some();
-    let known = controls(family, pid, &Look::new(family, &settings));
-    crate::drivers::sanitize_saved(&mut settings, &known);
-    defaults(&mut settings);
+    normalize(family, pid, &mut settings);
     let mut a = Lighting {
         name: model.name,
         kind: model.kind,
@@ -660,6 +666,9 @@ impl DeviceAdapter for Lighting {
         let save = save_on && self.family.save_blocked(pid).is_none();
         let before = self.settings.clone();
         merge_setting(&mut self.settings, key, value);
+        if key == SettingKey::Effect {
+            normalize(self.family, pid, &mut self.settings);
+        }
         if let Err(e) = self.apply(save) {
             // Some of the reports (the save too) may have gone out: send the
             // old look again the same way.
@@ -752,6 +761,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn circle_after_wave_up_uses_a_valid_stable_direction() {
+        let mut s = SettingsMap::new();
+        let f = Family::KeyboardV2;
+        merge_setting(
+            &mut s,
+            SettingKey::Effect,
+            SettingValue::Text("wave".into()),
+        );
+        merge_setting(
+            &mut s,
+            SettingKey::Direction,
+            SettingValue::Text("up".into()),
+        );
+        normalize(f, rep_pid(f), &mut s);
+        assert_eq!(Look::new(f, &s).dir, Dir::Up);
+        merge_setting(
+            &mut s,
+            SettingKey::Effect,
+            SettingValue::Text("circle".into()),
+        );
+        normalize(f, rep_pid(f), &mut s);
+        let circle = Look::new(f, &s);
+        assert_eq!(circle.dir, Dir::Left);
+        normalize(f, rep_pid(f), &mut s);
+        assert_eq!(f.packets(&circle), f.packets(&Look::new(f, &s)));
     }
 
     #[test]

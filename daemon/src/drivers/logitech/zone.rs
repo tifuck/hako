@@ -17,7 +17,6 @@ use anyhow::{bail, Context, Result};
 use hako_core::catalog::{SettingKey, SettingMeta, SettingValue, SettingsMap};
 use hako_core::config::{get_setting, merge_setting, ConfigPaths};
 use hako_core::device::{DeviceId, DeviceKind, DeviceSnapshot};
-use tracing::warn;
 
 #[cfg(test)]
 pub const PIDS: [u16; 2] = [0x0aad, 0x0ade];
@@ -84,17 +83,20 @@ pub fn open(pid: u16, ctx: &DriverCtx) -> Opened {
         settings,
         last_error: None,
     };
-    for key in [
-        SettingKey::MicSideTone,
-        SettingKey::VoicePrompts,
-        SettingKey::MicRotateToMute,
-    ] {
-        if let Some(v) = get_setting(&a.settings, key).and_then(wire_value) {
-            if let Err(e) = a.write(key, v) {
-                warn!("{}: restore {}: {e}", a.name, key.as_str());
+    a.last_error = super::restore_headset(
+        a.name,
+        &[
+            SettingKey::MicSideTone,
+            SettingKey::VoicePrompts,
+            SettingKey::MicRotateToMute,
+        ],
+        |key| {
+            if let Some(v) = get_setting(&a.settings, key).and_then(wire_value) {
+                a.write(key, v)?;
             }
-        }
-    }
+            Ok(())
+        },
+    );
     Ok(vec![Box::new(a)])
 }
 

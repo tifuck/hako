@@ -502,7 +502,7 @@ pub fn paired(link: &mut Link, skip: impl Fn(u8) -> bool) -> Result<Vec<(u8, u16
     Ok(subdevice_addrs(bits)
         .filter(|&addr| !skip(addr))
         .filter_map(|addr| {
-            let pid = link.get(addr, PROP_PID).ok()? as u16;
+            let pid = u16::try_from(link.get(addr, PROP_PID).ok()?).ok()?;
             (pid != 0 && pid != 0xffff).then_some((addr, pid))
         })
         .collect())
@@ -512,6 +512,8 @@ pub fn paired(link: &mut Link, skip: impl Fn(u8) -> bool) -> Result<Vec<(u8, u16
 pub struct Bragi {
     link: Link,
     addr: u8,
+    /// Raw PID of the receiver child, not its canonical settings PID.
+    paired_pid: Option<u16>,
     leds: usize,
     format: Option<Format>,
     software: Option<bool>,
@@ -525,6 +527,7 @@ impl Bragi {
         Self {
             link,
             addr,
+            paired_pid: None,
             leds: usize::from(leds),
             format: None,
             software: None,
@@ -534,7 +537,8 @@ impl Bragi {
     }
 
     /// Fails when nothing answers on `addr` (asleep, unpaired, wrong node).
-    pub fn probe(&mut self) -> Result<()> {
+    pub fn probe(&mut self, paired_pid: Option<u16>) -> Result<()> {
+        self.paired_pid = paired_pid;
         self.link.get(self.addr, PROP_MODE).map(drop)
     }
 
@@ -559,6 +563,16 @@ impl Bragi {
 }
 
 impl Backend for Bragi {
+    fn check_pairing(&mut self) -> Result<()> {
+        if let Some(pid) = self.paired_pid {
+            let current = self.link.get(self.addr, PROP_PID)?;
+            if current != u32::from(pid) {
+                bail!("receiver slot {:#04x} no longer holds {pid:04x}", self.addr);
+            }
+        }
+        Ok(())
+    }
+
     fn software(&mut self, on: bool) -> Result<()> {
         if self.software == Some(on) {
             return Ok(());

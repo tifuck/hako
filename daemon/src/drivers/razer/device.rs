@@ -128,7 +128,7 @@ pub fn open(pid: u16, ctx: &DriverCtx) -> Opened {
         paths: ctx.paths.clone(),
         link_up: false,
         last_poll: Instant::now(),
-        stage_count: MAX_DPI_STAGES,
+        stage_count: 0,
     };
     a.connect();
     info!(
@@ -157,7 +157,7 @@ pub struct RazerAdapter {
     /// The device answers (always true for wired-only models once open).
     link_up: bool,
     last_poll: Instant,
-    /// DPI stages the device reported (all five until it answers).
+    /// Zero until a complete stage block has been verified on this connection.
     stage_count: usize,
 }
 
@@ -282,6 +282,10 @@ impl RazerAdapter {
     fn set_save(&mut self, on: bool) -> Result<()> {
         if on && !self.saving() {
             let (lighting, stages) = storable(self.spec);
+            ensure!(
+                !stages || self.stage_count > 0,
+                "DPI stages not read; reconnect before saving"
+            );
             if lighting {
                 self.apply_lighting(VARSTORE, false)?;
             }
@@ -397,33 +401,21 @@ impl RazerAdapter {
     /// holds other ones.
     fn sync_stages(&mut self) -> Result<()> {
         let txn = self.link.txn(Family::DpiStages);
-        let chosen = STAGE_KEYS
+        self.stage_count = 0;
+        let resp = self.transact(txn, p::get_dpi_stages(NOSTORE))?;
+        let (active, dpis) = check_stage_block(&resp, self.spec.dpi_max, NOSTORE)?;
+        self.stage_count = dpis.len();
+        let read = dpis
             .iter()
-            .chain([&SettingKey::DpiStageActive])
-            .any(|&k| get_setting(&self.chosen, k).is_some());
-        let mut held = None;
-        match self.transact(txn, p::get_dpi_stages(NOSTORE)) {
-            Ok(resp) => {
-                let (active, dpis) = p::parse_dpi_stages(&resp);
-                if !dpis.is_empty() {
-                    self.stage_count = dpis.len();
-                    let read = dpis
-                        .iter()
-                        .zip(STAGE_KEYS)
-                        .map(|(&dpi, key)| (key, i64::from(dpi)))
-                        .chain([(SettingKey::DpiStageActive, i64::from(active))]);
-                    for (key, v) in read {
-                        if get_setting(&self.chosen, key).is_none() {
-                            merge_setting(&mut self.settings, key, SettingValue::Int(v));
-                        }
-                    }
-                    held = Some((active, dpis));
-                }
+            .zip(STAGE_KEYS)
+            .map(|(&dpi, key)| (key, i64::from(dpi)))
+            .chain([(SettingKey::DpiStageActive, i64::from(active))]);
+        for (key, v) in read {
+            if get_setting(&self.chosen, key).is_none() {
+                merge_setting(&mut self.settings, key, SettingValue::Int(v));
             }
-            Err(e) if !chosen => return Err(e),
-            Err(e) => debug!("{} dpi stages: {e}", self.spec.name),
         }
-        if chosen && held != Some(self.stage_values()) {
+        if (active, dpis) != self.stage_values() {
             self.write_stages(NOSTORE)?;
         }
         Ok(())
@@ -450,6 +442,10 @@ impl RazerAdapter {
     }
 
     fn write_stages(&mut self, store: u8) -> Result<()> {
+        ensure!(
+            self.stage_count > 0,
+            "DPI stages not read; reconnect before changing them"
+        );
         let (active, dpis) = self.stage_values();
         let txn = self.link.txn(Family::DpiStages);
         if store == VARSTORE {
@@ -621,11 +617,14 @@ fn store_stages(
     active: u8,
     dpis: &[u16],
 ) -> Result<()> {
-    check_stage_block(&transact(txn, p::get_dpi_stages(VARSTORE))?, dpi_max)?;
+    check_stage_block(
+        &transact(txn, p::get_dpi_stages(VARSTORE))?,
+        dpi_max,
+        VARSTORE,
+    )?;
     transact(txn, p::set_dpi_stages(VARSTORE, active, dpis))?;
     let back = transact(txn, p::get_dpi_stages(VARSTORE))?;
-    check_stage_block(&back, dpi_max)?;
-    let (got_active, got) = p::parse_dpi_stages(&back);
+    let (got_active, got) = check_stage_block(&back, dpi_max, VARSTORE)?;
     ensure!(
         got_active == active && got == dpis,
         "stored DPI stages read back as {got:?} (active {got_active}), wrote {dpis:?} (active {active})"
@@ -633,24 +632,24 @@ fn store_stages(
     Ok(())
 }
 
-/// A stored stage block that may be overwritten: valid checksum, VARSTORE
+/// A stage block that may be written back: valid checksum, storage byte
 /// echoed, 1..=5 stages that fit the answer, active stage among them, every
 /// DPI within 100..=`dpi_max`.
-fn check_stage_block(resp: &[u8; 90], dpi_max: u16) -> Result<()> {
+fn check_stage_block(resp: &[u8; 90], dpi_max: u16, store: u8) -> Result<(u8, Vec<u16>)> {
     let (active, dpis) = p::parse_dpi_stages(resp);
     let count = resp[10];
     let valid = p::crc_ok(resp)
-        && resp[8] == VARSTORE
+        && resp[8] == store
         && (1..=MAX_DPI_STAGES as u8).contains(&count)
         && dpis.len() == usize::from(count)
         && (1..=count).contains(&active)
         && dpis.iter().all(|d| (100..=dpi_max).contains(d));
     ensure!(
         valid,
-        "stored DPI stages look invalid, not touched: {:02x?}",
+        "DPI stages look invalid, not touched: {:02x?}",
         &resp[..usize::from(resp[5]).min(80) + 8]
     );
-    Ok(())
+    Ok((active, dpis))
 }
 
 /// Read the stored brightness of every LED back.
@@ -729,7 +728,7 @@ fn controls(spec: &Spec, link: &Link, settings: &SettingsMap, stages: usize) -> 
     if spec.dpi_max > 0 {
         c.push(SettingMeta::slider(K::Dpi, "DPI", 100.0, dpi_max, 50.0).unit("dpi"));
     }
-    if spec.stages {
+    if spec.stages && stages > 0 {
         for (i, &key) in STAGE_KEYS[..stages].iter().enumerate() {
             let label = format!("DPI stage {}", i + 1);
             c.push(SettingMeta::slider(key, &label, 100.0, dpi_max, 50.0).unit("dpi"));
@@ -1242,7 +1241,7 @@ mod tests {
             paths,
             link_up: true,
             last_poll: Instant::now(),
-            stage_count: MAX_DPI_STAGES,
+            stage_count: 0,
         }
     }
 
@@ -1335,6 +1334,34 @@ mod tests {
             .insert((0x0f, 0x04, 0x04, VARSTORE), vec![0x01, 0x04, wire]);
         assert!(verify_brightness(&mut fake.link(), 0x3f, &[0x04], 50).is_ok());
         assert!(verify_brightness(&mut fake.link(), 0x3f, &[0x04], 60).is_err());
+    }
+
+    #[test]
+    fn failed_stage_read_never_writes_fallback_values() {
+        let root = std::env::temp_dir().join(format!("hako-razer-baseline-{}", std::process::id()));
+        let fake = std::sync::Arc::new(std::sync::Mutex::new(Fake::new()));
+        let mut a = fake_adapter(0x008c, &fake, &root);
+        fake.lock().unwrap().fail = Some((0x04, 0x86));
+        a.connect();
+        writes(&fake);
+        fake.lock().unwrap().fail = None;
+        assert!(a.set_save(true).is_err());
+        assert!(!a.saving());
+        assert!(writes(&fake).is_empty());
+
+        a.connect();
+        a.set_save(true).unwrap();
+        merge_setting(&mut a.chosen, SettingKey::DpiStage1, SettingValue::Int(900));
+        writes(&fake);
+        fake.lock().unwrap().bad_crc = true;
+        a.connect();
+        assert!(!writes(&fake).contains(&(0x04, 0x06)));
+        fake.lock().unwrap().bad_crc = false;
+        assert!(a
+            .set(SettingKey::DpiStage1, SettingValue::Int(950))
+            .is_err());
+        assert!(writes(&fake).is_empty());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Save mode stores only user changes: connect re-applies NOSTORE, turning
@@ -1615,6 +1642,7 @@ mod tests {
         for (pid, change, write) in cases {
             let fake = std::sync::Arc::new(std::sync::Mutex::new(Fake::new()));
             let mut a = fake_adapter(pid, &fake, &root);
+            a.connect();
             choose_everything(&mut a);
             // Saved earlier: after a replug it shows what it stores.
             fake.lock().unwrap().store_shown();

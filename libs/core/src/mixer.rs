@@ -9,7 +9,7 @@
 use crate::ipc::AuxEffectChain;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -590,6 +590,8 @@ impl Scene {
         }
         let mut input_ids = HashSet::new();
         let mut apps = HashSet::new();
+        let mut jacks = HashMap::new();
+        let mut levels = HashMap::new();
         for i in &self.inputs {
             validate_id(&i.id)?;
             if !input_ids.insert(i.id.as_str()) {
@@ -626,9 +628,17 @@ impl Scene {
                         }
                         if let Some(item) = &s.alsa_input {
                             validate_alsa_item(item)?;
+                            if jacks.insert(&s.node, item).is_some_and(|old| old != item) {
+                                return Err(format!("conflicting input sources for {}", s.node));
+                            }
                         }
-                        if s.capture_percent.is_some_and(|p| p > 100) {
-                            return Err("capture level must be 0..=100 %".into());
+                        if let Some(p) = s.capture_percent {
+                            if p > 100 {
+                                return Err("capture level must be 0..=100 %".into());
+                            }
+                            if levels.insert(&s.node, p).is_some_and(|old| old != p) {
+                                return Err(format!("conflicting capture levels for {}", s.node));
+                            }
                         }
                     }
                 }
@@ -1754,6 +1764,25 @@ mod tests {
         };
         let json = serde_json::to_string(&state).unwrap();
         assert_eq!(serde_json::from_str::<MixerState>(&json).unwrap(), state);
+    }
+
+    #[test]
+    fn sources_sharing_a_node_must_agree_on_capture_settings() {
+        let mut m = sample();
+        m.live
+            .inputs
+            .push(hw("second", &["alsa_input.usb-mic.mono-fallback"], &[]));
+        let set = |input: &str, jack: &str, level| MixerOp::SetSourceCapture {
+            input: input.into(),
+            source: 0,
+            alsa_input: Some(jack.into()),
+            capture_percent: level,
+        };
+        m.apply(&set("voice", "Line", Some(66))).unwrap();
+        m.apply(&set("second", "Line", None)).unwrap();
+        m.apply(&set("second", "Line", Some(66))).unwrap();
+        assert!(m.apply(&set("second", "Mic", Some(66))).is_err());
+        assert!(m.apply(&set("second", "Line", Some(40))).is_err());
     }
 
     #[test]

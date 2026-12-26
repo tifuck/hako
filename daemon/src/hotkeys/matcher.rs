@@ -82,6 +82,13 @@ fn ms(v: u32) -> Duration {
     Duration::from_millis(u64::from(v))
 }
 
+fn dictation(action: HotkeyAction) -> bool {
+    matches!(
+        action,
+        HotkeyAction::VoiceTranscribe | HotkeyAction::VoiceTranscribeAlt
+    )
+}
+
 impl Matcher {
     /// New bindings; an unchanged binding keeps its session, a changed or
     /// removed one that was running is discarded.
@@ -111,12 +118,18 @@ impl Matcher {
         // Esc or another external stop can end dictation without a chord edge.
         if !recording {
             for (b, st) in &mut self.bindings {
-                if matches!(
-                    b.action,
-                    HotkeyAction::VoiceTranscribe | HotkeyAction::VoiceTranscribeAlt
-                ) {
+                if dictation(b.action) {
                     st.running = false;
                 }
+            }
+        }
+    }
+
+    /// The push-to-command take ended without a hotkey release (e.g. timeout).
+    pub fn jarvis_ended(&mut self) {
+        for (b, st) in &mut self.bindings {
+            if b.action == HotkeyAction::JarvisListen {
+                st.running = false;
             }
         }
     }
@@ -195,12 +208,20 @@ impl Matcher {
             .collect()
     }
 
-    /// Modifiers apps see held: physically down and not released for them.
+    /// Physical modifiers apps see. A grabbed remap contributes its target
+    /// through the virtual keyboard, never the source code.
     pub fn held_modifiers(&self) -> Vec<u16> {
         let mut out = Vec::new();
-        for k in &self.pressed {
-            if is_modifier(k.1) && !self.swallowed.contains(k) && !out.contains(&k.1) {
-                out.push(k.1);
+        for &(node, code) in &self.pressed {
+            if is_modifier(code)
+                && !self.swallowed.contains(&(node, code))
+                && !self
+                    .nodes
+                    .get(&node)
+                    .is_some_and(|n| n.grabbed && n.remapped.contains(&code))
+                && !out.contains(&code)
+            {
+                out.push(code);
             }
         }
         out
@@ -323,11 +344,19 @@ impl Matcher {
         now: Instant,
         v: &mut Verdict,
     ) {
+        // Both dictation profiles share one recorder. Claim it on Start, before
+        // the asynchronous recording notification, so only its owner can stop it.
+        let other_owner = dictation(self.bindings[i].0.action)
+            && self
+                .bindings
+                .iter()
+                .enumerate()
+                .any(|(j, (b, st))| i != j && dictation(b.action) && st.running);
         let (b, st) = &mut self.bindings[i];
         let chatter = st
             .last_stop
             .is_some_and(|t| now.saturating_duration_since(t) < ms(CHATTER_MS));
-        let edge = if chatter {
+        let edge = if chatter || other_owner {
             None
         } else if b.action.is_momentary() {
             Some(HotkeyEdge::Fire)
@@ -337,7 +366,9 @@ impl Matcher {
             Some(HotkeyEdge::Start)
         };
         match edge {
-            Some(HotkeyEdge::Start) => st.running = true,
+            // Start also tells Voice to stop spoken dictation. Never claim an
+            // existing session started by voice or IPC on its release.
+            Some(HotkeyEdge::Start) => st.running = !dictation(b.action) || !self.recording,
             Some(HotkeyEdge::Stop) => {
                 st.running = false;
                 st.last_stop = Some(now);
@@ -682,6 +713,56 @@ mod tests {
     }
 
     #[test]
+    fn another_hold_cannot_discard_a_latched_recording() {
+        for action in [VoiceTranscribe, HotkeyAction::VoiceTranscribeAlt] {
+            let mut m = matcher(&[
+                binding(HotkeyMode::Toggle, &[SPACE]),
+                HotkeyBinding {
+                    mode: HotkeyMode::Hold,
+                    ..HotkeyBinding::new("hold", action, &[X])
+                },
+            ]);
+            let toggle = [press(0, SPACE), release(10, SPACE)];
+            let brief = [press(20, X), release(21, X)];
+            assert_eq!(run(&mut m, &toggle), [(VoiceTranscribe, Start)]);
+            assert!(run(&mut m, &brief).is_empty());
+            m.set_recording(true);
+            assert!(run(&mut m, &brief).is_empty());
+            assert_eq!(run(&mut m, &toggle), [(VoiceTranscribe, Stop)]);
+        }
+    }
+
+    #[test]
+    fn a_hold_does_not_own_an_external_recording() {
+        let mut m = matcher(&[binding(HotkeyMode::Hold, &[SPACE])]);
+        m.set_recording(true);
+        assert_eq!(
+            run(&mut m, &[press(0, SPACE), release(1, SPACE)]),
+            [(VoiceTranscribe, Start)]
+        );
+    }
+
+    #[test]
+    fn jarvis_timeout_clears_only_its_own_latch() {
+        for mode in [HotkeyMode::Toggle, HotkeyMode::Smart] {
+            let mut m = matcher(&[
+                binding(HotkeyMode::Toggle, &[SPACE]),
+                HotkeyBinding {
+                    mode,
+                    ..HotkeyBinding::new("j", JarvisListen, &[X])
+                },
+            ]);
+            let listen = [press(0, X), release(10, X)];
+            let toggle = [press(20, SPACE), release(30, SPACE)];
+            assert_eq!(run(&mut m, &listen), [(JarvisListen, Start)]);
+            assert_eq!(run(&mut m, &toggle), [(VoiceTranscribe, Start)]);
+            m.jarvis_ended();
+            assert_eq!(run(&mut m, &listen), [(JarvisListen, Start)]);
+            assert_eq!(run(&mut m, &toggle), [(VoiceTranscribe, Stop)]);
+        }
+    }
+
+    #[test]
     fn ending_dictation_while_held_silences_the_release() {
         let mut m = matcher(&[binding(HotkeyMode::Hold, &[SPACE])]);
         assert_eq!(run(&mut m, &[press(0, SPACE)]), [(VoiceTranscribe, Start)]);
@@ -699,6 +780,17 @@ mod tests {
         let mut m = matcher(&[b]);
         let edges = run(&mut m, &[press(0, SPACE), release(500, SPACE)]);
         assert_eq!(edges, [(JarvisListen, Start), (JarvisListen, Stop)]);
+    }
+
+    #[test]
+    fn only_grabbed_remaps_hide_the_physical_modifier() {
+        let mut m = matcher(&[]);
+        let node = m.nodes.get_mut(&KBD).unwrap();
+        node.remapped.insert(CTRL);
+        run(&mut m, &[press(0, CTRL)]);
+        assert!(m.held_modifiers().is_empty());
+        m.nodes.get_mut(&KBD).unwrap().grabbed = false;
+        assert_eq!(m.held_modifiers(), [CTRL]);
     }
 
     #[test]

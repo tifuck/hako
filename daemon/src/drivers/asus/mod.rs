@@ -49,7 +49,7 @@ use crate::drivers::{DeviceAdapter, DriverCtx, Model, Opened};
 use anyhow::Context;
 use hako_core::catalog::{SettingKey, SettingMeta, SettingOption, SettingValue, SettingsMap};
 use hako_core::config::get_setting;
-use hako_core::device::{DeviceId, DeviceKind};
+use hako_core::device::DeviceKind;
 use protocol::{Effect, Transport};
 use tracing::{debug, warn};
 
@@ -145,27 +145,54 @@ fn open_earbuds(pid: u16, _ctx: &DriverCtx) -> Opened {
     Ok(vec![Box::new(a) as Box<dyn DeviceAdapter>])
 }
 
-/// The first known mouse and the first known keyboard on the receiver's
+/// The report addresses a kind, not a PID. Don't guess between two matches.
+fn omni_device<T>(paired: &[u16], find: impl Fn(u16) -> Option<T>) -> Option<(T, u16)> {
+    let mut matches = paired.iter().filter_map(|&d| find(d).map(|s| (s, d)));
+    let device = matches.next()?;
+    matches.next().is_none().then_some(device)
+}
+
+fn omni_matches(pid: u16, paired: &[u16]) -> bool {
+    let current = if mice::find_omni(pid).is_some() {
+        omni_device(paired, mice::find_omni).map(|(_, d)| d)
+    } else {
+        omni_device(paired, keyboards::find_omni).map(|(_, d)| d)
+    };
+    current == Some(pid)
+}
+
+/// Retire an obsolete adapter even if its receiver node never went away.
+fn check_omni(transport: &mut Option<Transport>) -> anyhow::Result<()> {
+    let t = transport.as_mut().context("device closed")?;
+    let Some(pid) = t.paired else { return Ok(()) };
+    let list = t.pairing_list();
+    if list.as_ref().is_ok_and(|paired| omni_matches(pid, paired)) {
+        return Ok(());
+    }
+    *transport = None;
+    list?;
+    anyhow::bail!("Omni pairing changed for {pid:04x}");
+}
+
+/// The known mouse and keyboard on the receiver's
 /// pairing list (G-Helper drives one of each: mice share report 3,
 /// keyboards report 2), minus those already open.
 fn open_omni(pid: u16, ctx: &DriverCtx) -> Opened {
     let (mut list, path) = Transport::open(pid, protocol::OMNI_IFACE, protocol::OMNI_LIST_REPORT)?;
-    let paired = protocol::parse_paired(&list.request(protocol::OMNI_LIST)?);
+    let paired = list.pairing_list()?;
     drop(list);
     debug!("Omni receiver {path}: paired {paired:04x?}");
-    let is_open = |paired: u16| {
-        ctx.open.contains(&DeviceId {
-            vendor_id: protocol::VID,
-            product_id: paired,
-            instance: path.clone(),
-        })
+    // Wait for the previous adapter on that report to release it. It checks
+    // its own pairing on each poll and before writing.
+    let held = |mouse: bool| {
+        ctx.open
+            .iter()
+            .any(|id| id.instance == path && mice::find_omni(id.product_id).is_some() == mouse)
     };
     let mut out: Vec<Box<dyn DeviceAdapter>> = Vec::new();
     let mut mouse_error = None;
-    let mouse = paired
-        .iter()
-        .find_map(|&d| mice::find_omni(d).map(|s| (s, d)));
-    if let Some((spec, d)) = mouse.filter(|&(_, d)| !is_open(d)) {
+    let mouse = omni_device(&paired, mice::find_omni);
+    if let Some((spec, d)) = mouse.filter(|_| !held(true)) {
         // A mouse that fails (e.g. its settings file) leaves the keyboard alone.
         match mice::MouseAdapter::open_paired(spec, pid, d, ctx.paths.clone()) {
             Ok(a) => out.push(Box::new(a)),
@@ -175,11 +202,9 @@ fn open_omni(pid: u16, ctx: &DriverCtx) -> Opened {
             }
         }
     }
-    let keyboard = paired
-        .iter()
-        .find_map(|&d| keyboards::find_omni(d).map(|s| (s, d)));
+    let keyboard = omni_device(&paired, keyboards::find_omni);
     let mut keyboard_error = None;
-    if let Some((spec, d)) = keyboard.filter(|&(_, d)| !is_open(d)) {
+    if let Some((spec, d)) = keyboard.filter(|_| !held(false)) {
         // Nor does a failing keyboard drop the mouse.
         match keyboards::KeyboardAdapter::open_paired(spec, pid, d, ctx.paths.clone()) {
             Ok(a) => out.push(Box::new(a)),
@@ -294,6 +319,17 @@ mod tests {
                 assert_eq!(family, Some(m.name), "{pid:04x}");
             }
         }
+    }
+
+    #[test]
+    fn omni_reports_follow_the_pairing_not_the_receiver_node() {
+        let paired = [0x1a94, 0x1c12];
+        assert!(omni_matches(0x1c12, &paired));
+        assert!(omni_matches(0x1a94, &paired));
+        assert!(!omni_matches(0x1c12, &[0x1a94, 0x1c31]));
+        assert!(!omni_matches(0x1a94, &[0x1a72, 0x1c12]));
+        assert!(!omni_matches(0x1c12, &[0x1a94]));
+        assert!(!omni_matches(0x1c12, &[0x1c12, 0x1c31]));
     }
 
     #[test]

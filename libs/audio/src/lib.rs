@@ -857,18 +857,20 @@ fn release_default(defaults: &mut DefaultState, owner: DefaultOwner) -> Result<(
     let Some(next) = defaults.release(owner) else {
         return Ok(());
     };
-    let moved = ours.as_deref().is_some_and(|ours| {
-        user_moved_default(
-            ours,
-            resolve_node_id(ours).is_ok(),
-            current_default_sink().ok().as_deref(),
-        )
-    });
+    // The mixer may already have removed Game. The configured sink still
+    // distinguishes an explicit choice from WirePlumber's fallback.
+    let configured = configured_default();
+    let moved = user_moved_claim(ours.as_deref(), configured.as_deref())
+        || ours.as_deref().is_some_and(|ours| {
+            user_moved_default(
+                ours,
+                resolve_node_id(ours).is_ok(),
+                current_default_sink().ok().as_deref(),
+            )
+        });
     if moved {
         info!("default output changed by the user; not restoring it");
-    } else if let Some(target) =
-        restore_target(next, configured_default().as_deref(), load_original())
-    {
+    } else if let Some(target) = restore_target(next, configured.as_deref(), load_original()) {
         if let Err(e) = restore_default_sink(&target) {
             defaults.pending = ours.map(|ours| (ours, target, Instant::now() + RESTORE_RETRY));
             return Err(e);
@@ -891,11 +893,12 @@ fn retry_restore(defaults: &mut DefaultState) {
         defaults.pending = Some((ours, target, at));
         return;
     }
-    let moved = user_moved_default(
-        &ours,
-        resolve_node_id(&ours).is_ok(),
-        current_default_sink().ok().as_deref(),
-    );
+    let moved = user_moved_claim(Some(&ours), configured_default().as_deref())
+        || user_moved_default(
+            &ours,
+            resolve_node_id(&ours).is_ok(),
+            current_default_sink().ok().as_deref(),
+        );
     if !moved {
         if let Err(e) = restore_default_sink(&target) {
             warn!("giving the default output back: {e:#}");
@@ -980,8 +983,8 @@ fn persist_original(original: Option<&str>) {
     }
 }
 
-/// The user picked another output while `ours` was the default. When `ours`
-/// no longer exists the server chose the fallback itself, so restoring is right.
+/// An effective sink change alone signals a user choice only while `ours`
+/// still exists. After removal it may just be the server's fallback.
 fn user_moved_default(ours: &str, ours_exists: bool, current: Option<&str>) -> bool {
     ours_exists && current.is_some_and(|current| current != ours)
 }
@@ -1866,7 +1869,11 @@ fn parse_percent(sget: &str) -> Option<u8> {
 }
 
 fn current_input_source(card: &str) -> Result<String> {
-    amixer(card, &["sget", "Input Source"])?
+    selected_input(card, &amixer(card, &["sget", "Input Source"])?)
+}
+
+fn selected_input(card: &str, output: &str) -> Result<String> {
+    output
         .lines()
         .find_map(|line| {
             line.trim()
@@ -1878,7 +1885,12 @@ fn current_input_source(card: &str) -> Result<String> {
 }
 
 fn set_input_source(card: &str, item: &str) -> Result<()> {
-    amixer(card, &["sset", "Input Source", item]).map(|_| ())
+    let output = amixer(card, &["sset", "Input Source", item])?;
+    let selected = selected_input(card, &output)?;
+    if selected != item {
+        bail!("ALSA card {card} selected {selected:?} instead of {item:?}");
+    }
+    Ok(())
 }
 
 fn same_effect_topology(current: &AuxEffectChain, proposed: &AuxEffectChain) -> bool {
@@ -2460,6 +2472,8 @@ mod tests {
             ("4", ["scontrols"]) => Ok(SWITCH_SCONTROLS.into()),
             ("4", ["sget", "Capture"]) => Ok(SWITCH_CAPTURE.into()),
             (_, ["sset", ..]) if SSET_FAILS.get() => bail!("amixer: card {card} is busy"),
+            ("3", ["sset", "Input Source", _]) => Ok(INPUT_SOURCE.into()),
+            (_, ["sset", "Input Source", item]) => Ok(format!("Item0: '{item}'")),
             (_, ["sset", ..]) => Ok(String::new()),
             _ => bail!("amixer: no such card {card}"),
         }
@@ -2511,6 +2525,7 @@ mod tests {
         assert_eq!(enum_items(INPUT_SOURCE), ["Rear Mic", "Front Mic", "Line"]);
         assert!(enum_items("Simple mixer control 'Capture',0\n").is_empty());
         assert_eq!(current_input_source("7").unwrap(), "Rear Mic");
+        assert!(set_input_source("3", "Line").is_err(), "still on Rear Mic");
 
         assert_eq!(
             card_capture_controls("7").unwrap(),
@@ -2786,6 +2801,27 @@ mod tests {
         defaults.claim(DefaultOwner::ChatMix, GAME.into(), None);
         claim_default(&mut defaults, DefaultOwner::ChatMix, GAME).unwrap();
         assert_eq!(defaults.held(), Some(GAME));
+        CONFIGURED.with(|c| *c.borrow_mut() = None);
+    }
+
+    #[test]
+    fn an_explicit_pick_survives_a_mixer_sink_that_is_already_gone() {
+        CONFIGURED.with(|c| *c.borrow_mut() = Some("hdmi".into()));
+        let mut defaults = DefaultState::default();
+        defaults.claim(
+            DefaultOwner::ChatMix,
+            CHATMIX_GAME.into(),
+            Some("speakers".into()),
+        );
+        release_default(&mut defaults, DefaultOwner::ChatMix).unwrap();
+        assert!(defaults.pending.is_none() && defaults.session_original.is_none());
+        defaults.pending = Some((
+            CHATMIX_GAME.into(),
+            Restore::To("speakers".into()),
+            Instant::now(),
+        ));
+        retry_restore(&mut defaults);
+        assert!(defaults.pending.is_none());
         CONFIGURED.with(|c| *c.borrow_mut() = None);
     }
 

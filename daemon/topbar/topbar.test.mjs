@@ -8,7 +8,8 @@ import {runInNewContext} from 'node:vm';
 function load(filename, names, globals) {
     const source = readFileSync(new URL(filename, import.meta.url), 'utf8')
         .replace(/^import .*$/gm, '')
-        .replace(/^export /gm, '')
+        .replace(/^export (default )?/gm, '')
+        .replace('import(', 'loadModule(')
         .replace('import.meta.url', JSON.stringify(import.meta.url));
     return runInNewContext(`${source}\n({${names}})`, {TextDecoder, ...globals}, {filename});
 }
@@ -22,7 +23,7 @@ function services(GLib, Gio = {}) {
         get_parent: () => dir, get_child: () => dir, get_path: () => '',
         query_filesystem_info: () => ({get_attribute_uint64: () => 1}),
     };
-    return load('services.js', 'UsageService, SystemSampler', {
+    return load('services.js', 'UsageService, SystemSampler, readSysfsGpu', {
         Gio: {File: {new_for_uri: () => dir, new_for_path: () => dir}, ...Gio}, GLib,
     });
 }
@@ -106,6 +107,39 @@ test('a visible, focusable sheet trigger survives empty readings and disappearin
     assert.equal(island._right.visible, false);
     assert.equal(island._left.visible, true);
     assert.equal(island._left.child.children.find(actor => actor.visible).text, 'hako');
+});
+
+test('a pending enable cannot leave a sampler running across disable and re-enable', async () => {
+    let timers = 0;
+    class Island {
+        enable() { timers++; }
+        disable() { timers--; }
+    }
+    const info = {get_attribute_uint64: () => 1, get_attribute_uint32: () => 0};
+    const {HakoTopbarExtension} = load('extension.js', 'HakoTopbarExtension', {
+        Extension: class {}, Gio: {FileQueryInfoFlags: {}}, loadModule: async () => ({Island}),
+    });
+    const extension = new HakoTopbarExtension();
+    extension.dir = {get_child: name => ({query_info: () => info, get_uri: () => name})};
+    const first = extension.enable();
+    extension.disable();
+    await Promise.all([first, extension.enable()]);
+    assert.equal(timers, 1);
+    extension.disable();
+    assert.equal(timers, 0);
+});
+
+test('missing GPU readings are not zero, but an idle GPU is valid', () => {
+    const files = {};
+    const {readSysfsGpu} = services({file_get_contents: path => [true, Buffer.from(files[path])]});
+    assert.equal(readSysfsGpu('card'), null);
+    files['card/gpu_busy_percent'] = '  ';
+    assert.equal(readSysfsGpu('card'), null);
+    files['card/gpu_busy_percent'] = '0';
+    const sample = readSysfsGpu('card');
+    assert.equal(sample.percent, 0);
+    assert.equal(sample.memoryUsedBytes, null);
+    assert.equal(sample.memoryTotalBytes, null);
 });
 
 test('NVIDIA samples only the first card in every interval', () => {

@@ -61,13 +61,13 @@ pub(super) fn palette_cmd() -> Cmd {
 }
 
 /// The two reports of a style; `speed` 1..=3.
-pub(super) fn style(e: &Effect, brightness: u8, speed: u8) -> Vec<Cmd> {
+pub(super) fn style(e: &Effect, brightness: u8, speed: u8, colour: u8) -> Vec<Cmd> {
     if e.style == 0 {
         return vec![cmd(&[0x05, 0x00])];
     }
     let param = match (e.color, e.speed) {
-        (true, false) => CUSTOM,
-        (true, true) => speed * 16 + CUSTOM,
+        (true, false) => colour,
+        (true, true) => speed * 16 + colour,
         _ => speed * 16,
     };
     vec![
@@ -106,14 +106,18 @@ mod tests {
 
     #[test]
     fn styles() {
-        let p = style(effect("static"), 200, 2);
+        let p = style(effect("static"), 200, 2, CUSTOM);
         assert_eq!(p[0][1..8], [0x05, 0x02, 0x00, 200, 0, 0, 0]);
         assert_eq!(p[1][1..5], [0x05, 0x02, 0x08, 7]);
-        let p = style(effect("breathing"), 10, 3);
+        let p = style(effect("breathing"), 10, 3, CUSTOM);
         assert_eq!(p[1][1..5], [0x05, 0x03, 0x08, 0x37]);
-        let p = style(effect("wave"), 10, 1);
+        assert_eq!(style(effect("breathing"), 10, 3, 4)[1][4], 0x34);
+        let p = style(effect("wave"), 10, 1, CUSTOM);
         assert_eq!(p[1][1..5], [0x05, 0x01, 0x08, 0x10]);
-        assert_eq!(style(effect("off"), 10, 1), vec![cmd(&[0x05, 0x00])]);
+        assert_eq!(
+            style(effect("off"), 10, 1, CUSTOM),
+            vec![cmd(&[0x05, 0x00])]
+        );
     }
 
     #[test]

@@ -67,8 +67,8 @@ pub enum Listen {
     Wake,
     /// The push-to-command hotkey: ends when it is released.
     Push,
-    /// A "yes" for a command that asks first: ends at a pause.
-    Confirm,
+    /// A "yes" for this request only: ends at a pause.
+    Confirm(u64),
 }
 
 struct Take {
@@ -143,7 +143,7 @@ impl Ear {
                 t.waiting = false;
                 None
             }
-            Listen::Confirm if !t.spoke => None,
+            Listen::Confirm(_) if !t.spoke => None,
             Listen::Wake if !t.spoke && now < t.started + EARLY_PAUSE => {
                 t.waiting = true;
                 None
@@ -172,7 +172,7 @@ impl Ear {
             + match t.kind {
                 Listen::Wake => WAKE_MAX,
                 Listen::Push => PUSH_MAX,
-                Listen::Confirm => CONFIRM_MAX,
+                Listen::Confirm(_) => CONFIRM_MAX,
             };
         let resume = t.waiting.then_some(t.started + RESUME_WAIT);
         let at = resume.map_or(cap, |r| r.min(cap));
@@ -318,7 +318,7 @@ pub enum JarvisOut {
     /// A command finished (also failures and "didn't catch that").
     Done(CommandOutcome),
     /// Listen once more for a "yes" (no wake word needed).
-    Confirm,
+    Confirm(u64),
     Type(String),
     /// Press this chord (evdev codes, in order) on the voice keyboard.
     Keys(Vec<u16>),
@@ -340,6 +340,7 @@ struct Timer {
 }
 
 struct Pending {
+    id: u64,
     action: Action,
     heard: String,
     file: Box<VoiceFile>,
@@ -352,6 +353,7 @@ pub struct Brain {
     actions: Actions,
     timers: Vec<Timer>,
     pending: Option<Pending>,
+    next_confirmation: u64,
     false_wakes: u64,
 }
 
@@ -376,6 +378,7 @@ impl Brain {
             actions: Actions::default(),
             timers: Vec::new(),
             pending: None,
+            next_confirmation: 1,
             false_wakes: 0,
         }
     }
@@ -404,11 +407,11 @@ impl Brain {
 
     pub fn heard(&mut self, kind: Listen, text: &str, file: &VoiceFile, now: Instant) {
         match kind {
-            Listen::Confirm => {
-                let Some(p) = self.pending.take() else {
+            Listen::Confirm(id) => {
+                let Some(p) = self.pending.take_if(|p| p.id == id) else {
                     return;
                 };
-                if is_yes(text) {
+                if now < p.until && is_yes(text) {
                     info!("jarvis: confirmed {}", action_name(&p.action));
                     let r = self.actions.run(&mut *self.env, &p.action, &p.file);
                     self.done(&p.heard, Some(&p.action), r);
@@ -429,8 +432,8 @@ impl Brain {
 
     pub fn failed(&mut self, kind: Listen, message: &str) {
         warn!("jarvis: transcription failed: {message}");
-        if kind == Listen::Confirm {
-            if let Some(p) = self.pending.take() {
+        if let Listen::Confirm(id) = kind {
+            if let Some(p) = self.pending.take_if(|p| p.id == id) {
                 self.done(&p.heard, Some(&p.action), Err("Not confirmed".into()));
             }
             return;
@@ -484,6 +487,14 @@ impl Brain {
         }
         if let Action::User { index, .. } = &action {
             if file.jarvis.commands.get(*index).is_some_and(|c| c.confirm) {
+                if self.pending.is_some() {
+                    self.done(
+                        heard,
+                        Some(&action),
+                        Err("Another command is waiting for confirmation".into()),
+                    );
+                    return;
+                }
                 let say = file.jarvis.commands[*index]
                     .say
                     .first()
@@ -493,13 +504,16 @@ impl Brain {
                     "Jarvis",
                     &format!("Say \u{201c}yes\u{201d} to run \u{201c}{say}\u{201d}"),
                 );
+                let id = self.next_confirmation;
+                self.next_confirmation += 1;
                 self.pending = Some(Pending {
+                    id,
                     action,
                     heard: heard.to_string(),
                     file: Box::new(file.clone()),
                     until: now + CONFIRM_WAIT,
                 });
-                self.env.voice(JarvisOut::Confirm);
+                self.env.voice(JarvisOut::Confirm(id));
                 return;
             }
         }
@@ -825,12 +839,12 @@ mod tests {
             "no ring, no ping bleed"
         );
 
-        ear.begin(Listen::Confirm, t);
+        ear.begin(Listen::Confirm(1), t);
         assert_eq!(ear.release(), None);
         assert_eq!(ear.speech(false, ms(300)), None, "nothing said yet");
         ear.speech(true, ms(500));
         assert!(ear.speech(false, ms(1500)).is_some());
-        ear.begin(Listen::Confirm, t);
+        ear.begin(Listen::Confirm(1), t);
         assert!(ear.tick(ms(6000)).0.is_some());
         ear.begin(Listen::Push, t);
         assert_eq!(ear.cancel(), Some(Listen::Push));
@@ -999,6 +1013,39 @@ mod tests {
     }
 
     #[test]
+    fn confirmations_never_cross_requests_or_outlive_the_deadline() {
+        let shared = Shared::default();
+        let mut b = Brain::new(Box::new(shared.clone()));
+        let mut file = VoiceFile::default();
+        file.jarvis.commands = ["first", "second"]
+            .map(|text| UserCommand {
+                say: vec![text.into()],
+                action: UserAction::Type { text: text.into() },
+                confirm: true,
+            })
+            .into();
+        let t = Instant::now();
+        b.heard(Listen::Push, "first", &file, t);
+        b.heard(Listen::Push, "second", &file, t);
+        assert_eq!(b.pending.as_ref().unwrap().heard, "first");
+        let later = t + CONFIRM_WAIT;
+        b.heard(Listen::Confirm(1), "yes", &file, later);
+        assert!(b.pending.is_none());
+        b.heard(Listen::Push, "second", &file, later);
+        b.failed(Listen::Confirm(1), "late failure");
+        b.heard(Listen::Confirm(1), "yes", &file, later);
+        assert_eq!(b.pending.as_ref().unwrap().heard, "second");
+        b.heard(Listen::Confirm(2), "yes", &file, later);
+        let f = shared.0.lock().unwrap();
+        let typed: Vec<_> = f
+            .voice
+            .iter()
+            .filter(|o| matches!(o, JarvisOut::Type(_)))
+            .collect();
+        assert_eq!(typed, [&JarvisOut::Type("second".into())]);
+    }
+
+    #[test]
     fn a_command_that_asks_first_runs_only_on_yes() {
         let shared = Shared::default();
         let mut b = Brain::new(Box::new(shared.clone()));
@@ -1013,11 +1060,16 @@ mod tests {
         }];
         let t = Instant::now();
         b.heard(Listen::Push, "shut down", &file, t);
-        assert!(shared.0.lock().unwrap().voice.contains(&JarvisOut::Confirm));
+        assert!(shared
+            .0
+            .lock()
+            .unwrap()
+            .voice
+            .contains(&JarvisOut::Confirm(1)));
         assert!(shared.0.lock().unwrap().spawned.is_empty());
-        b.heard(Listen::Confirm, "no", &file, t);
+        b.heard(Listen::Confirm(1), "no", &file, t);
         b.heard(Listen::Push, "shut down", &file, t);
-        b.heard(Listen::Confirm, "yes", &file, t);
+        b.heard(Listen::Confirm(2), "yes", &file, t);
         b.heard(Listen::Push, "shut down", &file, t);
         assert_eq!(
             b.tick(t + Duration::from_secs(31)),

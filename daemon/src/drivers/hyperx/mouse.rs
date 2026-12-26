@@ -1027,11 +1027,44 @@ impl UniversalMouse {
         }
     }
 
-    fn apply_key(&mut self, key: SettingKey) -> Result<()> {
+    /// A sleeping mouse offered all five stages. On wake discard disabled
+    /// choices, including the DPI alias of a now-disabled active stage.
+    fn reconcile_stages(&mut self, reply: &[u8]) -> Result<()> {
+        use SettingKey::*;
+        let (mask, active, _) = parse_stages(reply).context("bad DPI table")?;
+        if active >= 8 || mask & (1 << active) == 0 {
+            bail!("invalid live DPI stage");
+        }
+        self.mask = mask;
+        for s in [&mut self.user, &mut self.settings] {
+            for (i, key) in STAGES.into_iter().enumerate() {
+                if mask & (1 << i) == 0 {
+                    s.remove(key.as_str());
+                    if get_setting(s, DpiStageActive).and_then(|v| v.as_int()) == Some(i as i64 + 1)
+                    {
+                        s.remove(DpiStageActive.as_str());
+                        s.remove(Dpi.as_str());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_key(&mut self, key: SettingKey, restoring: bool) -> Result<()> {
         use SettingKey::*;
         let s = &self.settings;
         let packet = match key {
             k if TABLE_KEYS.contains(&k) => {
+                let reply = self
+                    .query(&uni(0x32, 0x02, &[0]))?
+                    .context("no DPI table from the mouse")?;
+                let s = if restoring {
+                    self.reconcile_stages(&reply)?;
+                    &self.user
+                } else {
+                    &self.settings
+                };
                 let get = |k| get_setting(s, k).and_then(|v| v.as_int());
                 let edit = TableEdit {
                     stages: STAGES.map(get),
@@ -1039,9 +1072,9 @@ impl UniversalMouse {
                     dpi: get(Dpi),
                     hz: get(ReportRate),
                 };
-                let reply = self
-                    .query(&uni(0x32, 0x02, &[0]))?
-                    .context("no DPI table from the mouse")?;
+                if restoring && edit == TableEdit::default() {
+                    return Ok(());
+                }
                 dpi_write(&reply, &edit).context("bad DPI table")?
             }
             LiftOffDistance => {
@@ -1115,7 +1148,7 @@ impl UniversalMouse {
         .filter_map(|(k, want)| want.then_some(k))
         .collect();
         for k in pending {
-            self.apply_key(k)?;
+            self.apply_key(k, true)?;
         }
         // Read requests take the profile slot as one byte.
         let reads = [
@@ -1240,7 +1273,7 @@ impl DeviceAdapter for UniversalMouse {
         // An asleep mouse gets everything on its next link-up instead.
         let applied = key != SettingKey::SaveToDevice && self.online;
         if applied {
-            if let Err(e) = self.apply_key(key) {
+            if let Err(e) = self.apply_key(key, false) {
                 // The mouse kept its old value; so do the UI and the file.
                 (self.user, self.settings) = before;
                 return Err(e);
@@ -1937,8 +1970,8 @@ mod tests {
         let mut shown = user.clone();
         record(&mut user, &mut shown, SettingKey::DpiStageActive, &int(4));
         assert_eq!(get_setting(&shown, SettingKey::Dpi), None);
-        // The wake-up re-apply, as `apply_key` builds it from `settings`.
-        let get = |k| get_setting(&shown, k).and_then(|v| v.as_int());
+        // The wake-up re-apply uses only the user's choices.
+        let get = |k| get_setting(&user, k).and_then(|v| v.as_int());
         let edit = TableEdit {
             stages: STAGES.map(get),
             active: get(SettingKey::DpiStageActive).and_then(|n| u8::try_from(n - 1).ok()),
@@ -2523,6 +2556,45 @@ mod tests {
                 remaps_dir: root.join("remaps"),
             },
         }
+    }
+
+    #[test]
+    fn disabled_stage_picked_asleep_does_not_block_restore() {
+        use SettingKey::*;
+        let root = std::env::temp_dir().join(format!("hako-universal-wake-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let node = root.join("hidraw");
+        let mut table = pad(&TABLE, 64);
+        table[3] = 0x07; // Stages 1..3 only, third active.
+        let mut ack = pad(&[0xff, 0x01], 64);
+        ack[14..16].copy_from_slice(&[0x40, 0x01]);
+        let mut records = Vec::new();
+        for reply in [
+            table.clone(),
+            ack,
+            table,
+            uni(0x37, 2, &[]),
+            uni(0x41, 2, &[127]),
+            uni(0x43, 3, &[]),
+        ] {
+            records.extend([0; 64]);
+            records.extend(reply);
+        }
+        std::fs::write(&node, records).unwrap();
+        let mut m = universal_on(Some(HidrawDevice::open(&node).unwrap()), &root);
+        for (k, v) in [(DpiStageActive, 5), (Dpi, 3200), (Brightness, 50)] {
+            record(&mut m.user, &mut m.settings, k, &SettingValue::Int(v));
+        }
+        m.resync().unwrap();
+        assert_eq!(m.mask, 7);
+        assert_eq!(int(&m.settings, DpiStageActive, 0), 3);
+        assert_eq!(int(&m.settings, Dpi, 0), 1600);
+        assert!(get_setting(&m.user, DpiStageActive).is_none());
+        assert_eq!(
+            &std::fs::read(&node).unwrap()[128..192],
+            brightness_write(50)
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

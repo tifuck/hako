@@ -544,21 +544,28 @@ fn read_settings(spec: &Spec, link: &mut dyn Link, out: &mut SettingsMap) -> Res
 /// How long Swarm II waits for a write to be confirmed.
 const WRITE_WAIT: Duration = Duration::from_millis(1500);
 
-/// Whether a CoAP message answers the PUT `mid` (Some(true): 2.xx, Some(false):
-/// an error code) or, as an update push, mentions `key`.
-fn write_ack(m: &[u8], mid: u16, key: &str) -> Option<bool> {
-    if m.len() >= 4 && m[2..4] == mid.to_be_bytes() {
-        match m[1] >> 5 {
-            2 => return Some(true),
-            4 | 5 => return Some(false),
-            _ => {}
-        }
+/// A successful PUT response or a matching update confirms the write.
+/// A contradictory value takes precedence even in a 2.xx response.
+fn write_ack(m: &[u8], mid: u16, key: &str, value: &str) -> Option<bool> {
+    let reply = m.get(2..4)? == mid.to_be_bytes();
+    if reply && matches!(m[1] >> 5, 4 | 5) {
+        return Some(false);
     }
     let docs =
         serde_json::Deserializer::from_slice(coap_payload(m)?).into_iter::<serde_json::Value>();
-    docs.flatten()
-        .any(|d| d.get("UP").is_some() && d.get("KVP").and_then(|k| k.get(key)).is_some())
-        .then_some(true)
+    let mut confirmed = reply;
+    for d in docs.flatten() {
+        if !reply && d.get("UP").is_none() {
+            continue;
+        }
+        if let Some(actual) = d.get("KVP").and_then(|k| k.get(key)) {
+            if actual.as_str() != Some(value) {
+                return Some(false);
+            }
+            confirmed = true;
+        }
+    }
+    confirmed.then_some(true)
 }
 
 /// `PUT set_kvp` of one key, one attempt; an error if the headset answers
@@ -579,7 +586,7 @@ fn put_kvp(spec: &Spec, link: &mut dyn Link, mid: u16, key: &str, value: &str) -
         let n = link.input(&mut buf)?;
         stream.extend_from_slice(fragment(&buf[..n]));
         while let Some(p) = take_packet(&mut stream) {
-            match coap_message(&p).and_then(|m| write_ack(m, mid, key)) {
+            match coap_message(&p).and_then(|m| write_ack(m, mid, key, value)) {
                 Some(true) => return Ok(()),
                 Some(false) => bail!("the headset rejected the setting"),
                 None => {}
@@ -1055,6 +1062,19 @@ mod tests {
         a.set(SettingKey::MicSideTone, SettingValue::Bool(false))
             .unwrap();
         assert_eq!(a.settings["mic_side_tone"], SettingValue::Bool(false));
+    }
+
+    #[test]
+    fn contradictory_updates_do_not_confirm_writes() {
+        let (mut a, _) = adapter_put(&STEALTH_700_GEN3, Some(GSI_700), Put::Push);
+        assert!(a
+            .set(SettingKey::MicSideTone, SettingValue::Bool(true))
+            .is_err());
+        assert!(!a.settings.contains_key("mic_side_tone"));
+        let mut reply = vec![0x60, 0x44, 0, 2, 0xff];
+        reply.extend_from_slice(br#"{"KVP":{"620":"0"}}"#);
+        assert_eq!(write_ack(&reply, 2, "620", "1"), Some(false));
+        assert_eq!(write_ack(&reply, 2, "620", "0"), Some(true));
     }
 
     #[test]
