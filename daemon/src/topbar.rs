@@ -175,17 +175,18 @@ fn check(status: &mut TopbarStatus, disable: Option<&str>) -> Result<Vec<TopbarC
     Ok(remaining)
 }
 
-/// `Err(why)` when this session cannot run the extension.
-fn support() -> Result<(), String> {
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    if !desktop.split(':').any(|d| d.eq_ignore_ascii_case("GNOME")) {
-        let shown = if desktop.is_empty() {
-            "unknown"
-        } else {
-            &desktop
-        };
-        return Err(format!("Needs GNOME Shell; this desktop is {shown}."));
+/// The user service can start before login and never inherit a desktop name.
+/// Only reject a known non-GNOME desktop here. Before enabling, `scan` checks
+/// the running Shell via `gnome-extensions` and can retry after login.
+fn check_desktop(desktop: &str) -> Result<(), String> {
+    if !desktop.is_empty() && !desktop.split(':').any(|d| d.eq_ignore_ascii_case("GNOME")) {
+        return Err(format!("Needs GNOME Shell; this desktop is {desktop}."));
     }
+    Ok(())
+}
+
+fn support() -> Result<(), String> {
+    check_desktop(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default())?;
     let out = run_timeout(
         Command::new("gnome-shell").arg("--version"),
         None,
@@ -644,6 +645,17 @@ mod tests {
             "original"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_desktop_at_boot_does_not_block_the_live_shell_check() {
+        assert!(check_desktop("").is_ok());
+        assert!(check_desktop("ubuntu:GNOME").is_ok());
+        assert!(check_desktop("gnome").is_ok());
+        assert_eq!(
+            check_desktop("KDE").unwrap_err(),
+            "Needs GNOME Shell; this desktop is KDE."
+        );
     }
 
     #[test]
