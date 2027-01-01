@@ -23,10 +23,37 @@ function services(GLib, Gio = {}) {
         get_parent: () => dir, get_child: () => dir, get_path: () => '',
         query_filesystem_info: () => ({get_attribute_uint64: () => 1}),
     };
-    return load('services.js', 'UsageService, SystemSampler, readSysfsGpu', {
+    return load('services.js', 'UsageService, SystemSampler, readSysfsGpu, readSettings, AI_PROVIDERS', {
         Gio: {File: {new_for_uri: () => dir, new_for_path: () => dir}, ...Gio}, GLib,
     });
 }
+
+function settings(data) {
+    return services({file_get_contents: () => [true, Buffer.from(JSON.stringify(data))]}).readSettings();
+}
+
+test('legacy options keep the matching sheet, automatic chart and clock, and no extra bar readings', () => {
+    const old = settings({layout: 'ticker'});
+    assert.equal(old.sheet, 'ticker');
+    assert.equal(old.chart, 'auto');
+    assert.equal(old.clock, 'auto');
+    assert.ok(old.details && !old.disk && !old.network);
+    assert.deepEqual({...old.alert_rules}, {});
+
+    const custom = settings({layout: 'pulse', sheet: 'meters', clock: 'right', chart: 'area',
+        disk: true, network: true, details: false, alert_rules: {
+            cpu: {enabled: false}, grok: {enabled: true, warn_at: 30, crit_at: 60},
+            disk: {warn_at: 100, crit_at: 10}, network: {},
+        }});
+    assert.equal(custom.sheet, 'meters');
+    assert.equal(custom.chart, 'area');
+    assert.equal(custom.clock, 'right');
+    assert.ok(!custom.details && custom.disk && custom.network);
+    assert.deepEqual({...custom.alert_rules.cpu}, {enabled: false, warn_at: 80, crit_at: 95});
+    assert.deepEqual({...custom.alert_rules.grok}, {enabled: true, warn_at: 30, crit_at: 60});
+    assert.deepEqual({...custom.alert_rules.disk}, {enabled: true, warn_at: 99, crit_at: 100});
+    assert.equal(custom.alert_rules.network, undefined);
+});
 
 function sampler() {
     let argv;
@@ -65,17 +92,56 @@ test('text falls back on Paper, low-contrast overrides and hover, not on readabl
     assert.equal(textColor('#7c3aed', paper), '#7c3aed');
 });
 
-function capsule(settings, usage) {
-    class Actor {
-        constructor(props) { Object.assign(this, {visible: true, children: []}, props); }
-        add_child(actor) { this.children.push(actor); }
-        connect(signal, callback) { this[signal] = callback; }
-        set_style() {}
+class Actor {
+    constructor(props) {
+        Object.assign(this, {visible: true, children: [], clutter_text: {}, style_class: ''}, props);
+        if (this.child)
+            this.add_child(this.child);
     }
+    add_child(actor) { this.insert_child_at_index(actor, this.children.length); }
+    insert_child_at_index(actor, index) {
+        assert.ok(!actor.parent);
+        actor.parent = this;
+        this.children.splice(index, 0, actor);
+    }
+    get_children() { return this.children; }
+    get_parent() { return this.parent; }
+    remove_child(actor) {
+        actor.parent = null;
+        this.children.splice(this.children.indexOf(actor), 1);
+    }
+    destroy() { this.parent?.remove_child(this); }
+    connect(signal, callback) { this[signal] = callback; }
+    set_style(style) { this.style = style; }
+    add_style_class_name(name) { this.style_class += ' ' + name; }
+    remove_style_class_name(name) { this.style_class = this.style_class.replace(name, ''); }
+    hide() { this.visible = false; }
+    queue_repaint() { this.dirty = true; }
+    all() { return [this, ...this.children.flatMap(a => a.all())]; }
+}
+
+function shell() {
+    const center = new Actor();
+    const clock = new Actor();
+    center.add_child(clock);
     const {Island} = load('island.js', 'Island', {
-        St: {BoxLayout: Actor, Button: Actor, Label: Actor}, Clutter: {ActorAlign: {}},
-        Main: {panel: {_centerBox: {insert_child_at_index() {}}, statusArea: {}}},
+        St: {BoxLayout: Actor, Button: Actor, Label: Actor, Widget: Actor, DrawingArea: Actor, Icon: Actor, Side: {}},
+        Clutter: {ActorAlign: {}, Orientation: {HORIZONTAL: 0, VERTICAL: 1}, BinLayout: class {}},
+        Pango: {EllipsizeMode: {}, WrapMode: {}},
+        Cairo: {LinearGradient: class { addColorStopRGBA() {} }},
+        Main: {uiGroup: new Actor(), panel: {_centerBox: center, statusArea: {dateMenu: {container: clock}},
+            menuManager: {addMenu() {}}}},
+        PopupMenu: {PopupBaseMenuItem: Actor, PopupMenu: class extends Actor {
+            constructor() { super(); this.actor = new Actor(); }
+            addMenuItem(item) { this.actor.add_child(item); }
+            toggle() { this.isOpen = !this.isOpen; this['open-state-changed'](this, this.isOpen); }
+        }},
     });
+    return {Island, center, clock};
+}
+
+function capsule(settings, usage) {
+    const {Island} = shell();
     const island = new Island({services: {AI_PROVIDERS: [{id: 'grok', label: 'Grok', percentKey: 'weekly_percent'}]}});
     island._settings = settings;
     island._layout = {metric: () => ({actor: new Actor(), set() {}})};
@@ -107,6 +173,147 @@ test('a visible, focusable sheet trigger survives empty readings and disappearin
     assert.equal(island._right.visible, false);
     assert.equal(island._left.visible, true);
     assert.equal(island._left.child.children.find(actor => actor.visible).text, 'hako');
+});
+
+function dashboard(options, gpuAvailable = true) {
+    const {Island, clock, center} = shell();
+    const {AI_PROVIDERS} = services({});
+    const history = Object.fromEntries(['cpu', 'memory', 'gpu', 'down', 'up'].map(key =>
+        [key, {values: () => [12, 24, 20]}]));
+    const state = {cpu: 99.7, memory: {percent: 39.5, usedBytes: 1, totalBytes: 2}, gpu: null,
+        disk: {percent: 94.5, usedBytes: 1, totalBytes: 2}, network: {down: 2048, up: 128}};
+    class Source {
+        connect() { return () => {}; }
+        destroy() {}
+    }
+    const island = new Island({services: {
+        AI_PROVIDERS, HISTORY_SAMPLES: 150, readSettings: () => settings(options),
+        SystemSampler: class extends Source {
+            constructor() { super(); Object.assign(this, {gpuAvailable, history, state}); }
+        },
+        UsageService: class extends Source {
+            checkedAt = {format: () => '12:00'};
+            state = {
+                claude: {visible: true, payload: {weekly_percent: 30, session_percent: 69.5}},
+                grok: {visible: true, failed: true, payload: {reason: 'usage_unknown'}},
+                chatgpt: {visible: true, stale: true, failed: true, payload: {display_percent: 81}},
+            };
+            refresh(force) { this.forced = force; }
+        },
+    }});
+    island.enable();
+    return {island, clock, center};
+}
+
+function paint(area) {
+    assert.ok(area.dirty);
+    const calls = [];
+    area.get_surface_size = () => [300, 30];
+    area.get_context = () => new Proxy({}, {get: (_obj, name) => (...args) => {
+        assert.ok(args.every(arg => typeof arg !== 'number' || Number.isFinite(arg)));
+        calls.push(name);
+    }});
+    area.repaint(area);
+    assert.equal(calls.at(-1), '$dispose');
+    return calls;
+}
+
+const layouts = ['island', 'meters', 'ticker', 'pillars', 'pulse', 'segments'];
+
+test('all bar and sheet pairs keep the native clock and render every available reading', () => {
+    for (const layout of layouts) {
+        for (const sheet of layouts) {
+            const gpu = layout === sheet;
+            const {island, clock, center} = dashboard({layout, sheet, ai_plans: true}, gpu);
+            assert.equal(island._capsule.children.indexOf(clock), layout === 'ticker' ? 0 : 1);
+            assert.ok(island._capsule.style_class.includes('isl-layout-' + layout));
+            assert.ok(island._sheet.actor.style_class.includes('isl-layout-' + sheet));
+            assert.equal(!!island._capsuleSystem.gpu, gpu);
+            assert.equal(!!island._sheetMeters.gpu, gpu);
+            assert.equal(island._capsuleSystem.disk, undefined);
+            assert.ok(island._sheetMeters.disk);
+            assert.ok(island._sparks.every(area => !area.dirty));
+            island._left.clicked();
+            assert.ok(island._sheet.isOpen);
+            for (const area of island._sparks)
+                paint(area);
+            const refresh = island._sheet.actor.all().find(a => a.accessible_name === 'Refresh usage now');
+            assert.ok(refresh.can_focus);
+            refresh.clicked();
+            assert.ok(island._usage.forced);
+            island.disable();
+            assert.equal(center.children.length, 1);
+            assert.equal(center.children[0], clock);
+        }
+    }
+});
+
+test('explicit clock positions override automatic order, unknown sheets follow the bar', () => {
+    for (const [index, clock] of ['left', 'center', 'right'].entries()) {
+        const result = dashboard({layout: 'ticker', sheet: 'invalid', clock, ai_plans: true});
+        assert.equal(result.island._capsule.children[index], result.clock);
+        assert.equal(result.island._sheetId, 'ticker');
+    }
+});
+
+test('pulse paints the latest waveform even while closed; chart overrides reach the sheet', () => {
+    for (const chart of ['auto', 'area', 'line']) {
+        const {island} = dashboard({layout: 'pulse', sheet: 'ticker', chart, disk: true});
+        const calls = id => paint(island._capsuleSystem[id].actor.children[0]);
+        assert.equal(calls('cpu').includes('setSource'), chart !== 'line');
+        assert.ok(!calls('disk').includes('setSource'));
+        island._left.clicked();
+        assert.equal(paint(island._sparks[0]).includes('setSource'), chart === 'area');
+    }
+});
+
+test('segments paint LED blocks, not numeric labels, and a separate history trace', () => {
+    const {island} = dashboard({layout: 'segments'});
+    const cpu = island._capsuleSystem.cpu.actor;
+    assert.equal(paint(cpu.children[0]).filter(c => c === 'rectangle').length, 8);
+    assert.ok(cpu.all().every(a => !a.visible || !a.text));
+    island._left.clicked();
+    const strip = island._sheet.actor.all().find(a => a.style_class === 'isl-strip');
+    assert.equal(paint(strip.children[0]).filter(c => c === 'rectangle').length, 32);
+    assert.ok(paint(strip.children[1]).includes('lineTo'));
+});
+
+test('rounded global and per-reading alerts survive low-contrast fallback, including secondary limits', () => {
+    const options = {layout: 'island', sheet: 'pulse', ai_plans: true, disk: true, network: true,
+        colors: {bg: '#f6f7f9', hover: '#e6e8ec', text: '#16181d', warn: '#eeeeee', crit: '#ffffff'},
+        alert_rules: {cpu: {enabled: false}, memory: {warn_at: 40, crit_at: 60}, claude: {warn_at: 30, crit_at: 70}}};
+    const {island} = dashboard(options);
+    assert.match(island._left.accessible_name, /CPU 100 percent, RAM 40 percent, warning/);
+    assert.match(island._left.accessible_name, /Disk 95 percent, critical/);
+    assert.equal(island._capsuleNetwork.text, '↓2.0K ↑128B');
+    assert.match(island._right.accessible_name, /Claude 30 percent, warning/);
+    island._left.clicked();
+    const visible = root => root.all().filter(a => a.visible && a.text).map(a => a.text);
+    assert.ok(visible(island._capsule).includes('!!95'));
+    assert.ok(visible(island._sheet.actor).includes('!!95%'));
+    assert.ok(visible(island._sheet.actor).includes('!40%'));
+    assert.equal(island._plans.claude.lines[1].text, '!!Session 70%');
+    assert.equal(island._plans.claude.lines[1].style, 'color: #16181d;');
+    const off = dashboard({...options, alerts: false}).island;
+    assert.doesNotMatch(off._left.accessible_name + off._right.accessible_name, /warning|critical/);
+    assert.equal(off._plans.claude.lines[1].text, 'Session 70%');
+});
+
+test('details switch keeps failures and stale states; empty side columns collapse', () => {
+    const {island} = dashboard({layout: 'pulse', ai_plans: true, details: false});
+    island._right.clicked();
+    assert.ok(!island._details.memory.visible && !island._details.disk.visible);
+    assert.ok(island._details.gpu.visible);
+    assert.match(island._details.gpu.text, /unavailable/);
+    assert.ok(island._plans.claude.lines.every(line => !line.visible));
+    assert.equal(island._plans.grok.lines[0].text, 'Usage unknown');
+    assert.equal(island._plans.chatgpt.state.text, 'Stale');
+    assert.equal(island._dashboard.orientation, 0);
+    for (const state of Object.values(island._usage.state))
+        Object.assign(state, {visible: false, inactive: true});
+    island._renderUsage();
+    assert.equal(island._dashboard.orientation, 1);
+    assert.match(island._usageNote.text, /no active plan/);
 });
 
 test('a pending enable cannot leave a sampler running across disable and re-enable', async () => {

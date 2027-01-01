@@ -1,16 +1,13 @@
-/* hako top bar: one capsule around the clock and a sheet below it.
-   hakod writes this file with the theme's colours in place of each slot
-   (the hako_core::topbar::TopbarPalette field names between at signs).
-   Backgrounds stay opaque: St has no
-   backdrop blur, so translucency shows windows through text. */
+/* hakod resolves the palette and geometry before Shell loads this file.
+   Surfaces stay opaque: St has no backdrop blur. */
 
 /* ---- capsule ---- */
 
 .isl-capsule {
-    margin: 3px 0;
-    padding: 0 3px;
-    border: 1px solid @border@;
-    border-radius: 99px;
+    margin: 2px 0;
+    padding: 0 2px;
+    border: @border_width@px solid @border@;
+    border-radius: @bar_radius@px;
     background-color: @bg@;
 }
 
@@ -18,26 +15,20 @@
     border-color: @border_open@;
 }
 
-.isl-capsule .panel-button {
-    margin: 0;
-}
-
 #panel .isl-capsule .panel-button {
+    margin: 0;
+    border-radius: @bar_radius@px;
     color: @text@;
 }
 
 .isl-part {
     padding: 0 8px;
-    border-radius: 99px;
-}
-
-.isl-part:hover,
-.isl-part:focus {
-    background-color: @hover@;
+    border: 1px solid transparent;
+    border-radius: @bar_radius@px;
 }
 
 .isl-part-box {
-    spacing: 10px;
+    spacing: @gap@px;
 }
 
 .isl-metric {
@@ -46,46 +37,93 @@
 
 .isl-metric-value {
     color: @value@;
-    font-family: "Ubuntu Sans Mono", monospace;
-    font-size: 0.85em;
+    font-family: @font@;
+    font-size: @size@;
     font-weight: 600;
+    min-width: 1.2em;
+    text-align: center;
 }
 
-/* Meters: the number over a short level bar. */
-.isl-metric-stacked {
+/* Meters: raised wings with the levels directly underneath the figures. */
+.isl-capsule.isl-layout-meters {
+    padding: 0;
     spacing: 2px;
 }
 
-.isl-metric-stacked .isl-metric-value {
-    font-size: 0.8em;
-}
-
-/* Ticker: the clock leads, readings follow as name and number. */
-.isl-layout-ticker .isl-part-box {
-    spacing: 12px;
-}
-
-.isl-metric-name {
-    font-size: 0.78em;
-    font-weight: bold;
-}
-
-/* Pillars: level columns only, packed tight. */
-.isl-layout-pillars .isl-part {
+.isl-layout-meters .isl-part {
+    background-color: @raised@;
     padding: 0 10px;
 }
 
-.isl-layout-pillars .isl-part-box {
-    spacing: 4px;
+.isl-metric-stacked {
+    spacing: 1px;
 }
 
-/* ---- sheet ---- */
+/* Ticker: compact instrument tags followed by their quotes. */
+.isl-layout-ticker .isl-part {
+    padding: 0 5px;
+}
+
+.isl-metric-name {
+    padding: 1px 4px;
+    border-radius: 4px;
+    background-color: @raised@;
+    font-size: 0.8em;
+    font-weight: bold;
+}
+
+/* Pillars: two banks of slim faders framing a raised clock. */
+.isl-layout-pillars .isl-part {
+    padding: 0 9px;
+}
+
+#panel .isl-capsule.isl-layout-pillars .panel-button {
+    background-color: @raised@;
+}
+
+/* Pulse: each trace ends at its own readout. */
+.isl-layout-pulse .isl-metric {
+    spacing: 3px;
+    padding: 0 4px;
+    background-color: @raised@;
+    border-radius: 6px;
+}
+
+.isl-layout-pulse .isl-part {
+    padding: 0 3px;
+}
+
+/* Segments: inset LED strips on a raised console. */
+.isl-capsule.isl-layout-segments {
+    background-color: @raised@;
+    padding: 0;
+}
+
+.isl-layout-segments .isl-part {
+    background-color: @bg@;
+    padding: 0 7px;
+}
+
+.isl-capsule .isl-part:hover,
+.isl-capsule .isl-part:focus,
+#panel .isl-capsule .panel-button:hover,
+#panel .isl-capsule .panel-button:focus,
+#panel .isl-capsule .panel-button:active {
+    background-color: @hover@;
+}
+
+.isl-part:focus {
+    border-color: @text@;
+}
+
+/* ---- shared sheet typography and controls ---- */
 
 .isl-sheet .popup-menu-content {
-    padding: 18px;
-    border: 1px solid @border@;
-    border-radius: 20px;
+    padding: @padding@px;
+    border: @border_width@px solid @border@;
+    border-radius: @sheet_radius@px;
     background-color: @bg@;
+    color: @text@;
 }
 
 .isl-sheet-item,
@@ -96,259 +134,297 @@
     background-color: transparent;
 }
 
-.isl-sheet-grid {
-    spacing: 26px;
+.isl-col,
+.isl-usage,
+.isl-plans {
+    spacing: 10px;
 }
-
-.isl-col {
-    spacing: 8px;
-}
-
-.isl-col-system { width: 220px; }
-.isl-col-usage { width: 236px; }
 
 .isl-col-head {
-    spacing: 8px;
-    min-height: 26px;
+    min-height: 28px;
+    spacing: 10px;
 }
 
 .isl-col-title {
-    color: @muted@;
-    font-size: 0.85em;
+    color: @text@;
+    font-size: 1.08em;
+    font-weight: bold;
+}
+
+.isl-chip {
+    padding: 2px 8px;
+    border-radius: 99px;
+    background-color: @raised@;
+    color: @value@;
+    font-size: 0.8em;
     font-weight: 600;
 }
 
-.isl-big-rings {
-    spacing: 18px;
-    padding: 2px 0 4px;
+.isl-row {
+    spacing: 10px;
 }
 
-.isl-big-ring {
-    spacing: 4px;
+.isl-key {
+    spacing: 6px;
 }
 
-.isl-ring-value {
+.isl-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 4px;
+    background-color: @disk@;
+}
+
+.isl-name {
     color: @text@;
-    font-family: "Ubuntu Sans Mono", monospace;
     font-size: 0.9em;
     font-weight: 600;
 }
 
-.isl-caption {
-    color: @muted@;
-    font-size: 0.78em;
-}
-
-.isl-line {
-    spacing: 4px;
-}
-
-.isl-detail {
-    color: @sub@;
-    font-size: 0.8em;
-}
-
-.isl-layout-island .isl-detail {
+.isl-ring-value,
+.isl-row-value,
+.isl-meter-value,
+.isl-big,
+.isl-wave-value {
+    font-family: @font@;
+    font-weight: 600;
     color: @value@;
-    font-size: 0.85em;
-}
-
-.isl-layout-island .isl-detail.isl-mono,
-.isl-mono {
-    color: @value@;
-    font-family: "Ubuntu Sans Mono", monospace;
-    font-size: 0.82em;
-}
-
-.isl-row {
-    spacing: 8px;
-    margin-top: 6px;
-}
-
-.isl-row-name {
-    color: @muted@;
-    font-size: 0.82em;
 }
 
 .isl-row-value {
-    color: @value@;
-    font-family: "Ubuntu Sans Mono", monospace;
-    font-size: 0.82em;
+    font-size: 0.87em;
 }
 
-.isl-track {
-    height: 4px;
-    border-radius: 99px;
-    background-color: @border@;
-}
-
-.isl-fill {
-    height: 4px;
-    border-radius: 99px;
-}
-
-.isl-fill-disk {
-    background-color: @disk@;
-}
-
-.isl-plan {
-    spacing: 12px;
-    padding: 4px 0 6px;
-}
-
-.isl-plan-text {
-    spacing: 2px;
-}
-
-.isl-plan-head {
-    spacing: 8px;
-}
-
-.isl-plan-name {
-    color: @text@;
-    font-weight: bold;
-}
-
-.isl-plan-line {
-    color: @sub@;
-    font-size: 0.8em;
-}
-
-.isl-plan-line-warn {
-    color: @text@;
-}
-
-.isl-chip {
-    padding: 1px 8px;
-    border-radius: 99px;
-    color: @sub@;
-    background-color: @raised@;
-    font-size: 0.75em;
-}
-
-.isl-note {
-    color: @muted@;
-    font-size: 0.78em;
-}
-
-/* ---- Meters sheet: one column of labelled bars ---- */
-
-.isl-col-list {
-    width: 300px;
-    spacing: 6px;
-}
-
-.isl-list-usage {
-    margin-top: 14px;
+.isl-meter-value {
+    font-size: 0.95em;
+    text-align: right;
 }
 
 .isl-meter {
     spacing: 5px;
-    padding-bottom: 4px;
 }
 
-.isl-meter-head {
-    spacing: 10px;
+.isl-detail,
+.isl-plan-line {
+    color: @sub@;
+    font-size: 0.83em;
 }
 
-.isl-meter-name {
-    color: @text@;
-    font-size: 0.88em;
-    font-weight: 600;
-}
-
-.isl-meter-value {
-    color: @value@;
-    font-family: "Ubuntu Sans Mono", monospace;
-    font-size: 0.88em;
-    font-weight: 600;
-}
-
-/* ---- Ticker sheet: a table, one line per reading ---- */
-
-.isl-table {
-    width: 470px;
-    spacing: 9px;
-}
-
-.isl-table-head {
-    margin-top: 10px;
+.isl-usage {
+    margin-top: 4px;
     padding-top: 10px;
     border-top: 1px solid @border@;
 }
 
-.isl-trow {
-    spacing: 12px;
-}
-
-.isl-tname {
-    width: 52px;
-    font-size: 0.8em;
-    font-weight: bold;
-}
-
-.isl-tvalue {
-    width: 40px;
-    color: @value@;
-    font-family: "Ubuntu Sans Mono", monospace;
-    font-size: 0.85em;
-    font-weight: 600;
-    text-align: right;
-}
-
-.isl-tdetail {
+.isl-plan-text {
     spacing: 1px;
 }
 
-.isl-tdetail .isl-row-value {
-    font-size: 0.8em;
-}
-
-/* ---- Pillars sheet: a board of large numbers ---- */
-
-.isl-board {
-    width: 432px;
-    spacing: 8px;
-}
-
-.isl-board-row {
-    spacing: 16px;
-    padding-bottom: 6px;
-}
-
-.isl-cell {
-    spacing: 3px;
-}
-
-.isl-cell-head {
-    spacing: 6px;
-}
-
-.isl-cell-name {
-    color: @muted@;
-    font-size: 0.8em;
+.isl-plan-line-warn {
+    color: @text@;
     font-weight: 600;
 }
 
-.isl-big {
-    font-family: "Ubuntu Sans Mono", monospace;
-    font-size: 1.9em;
-    font-weight: 300;
-}
-
-.isl-cell .isl-detail,
-.isl-board .isl-plan-line {
-    font-size: 0.75em;
+.isl-note {
+    color: @muted@;
+    font-size: 0.82em;
 }
 
 .isl-icon-btn {
     padding: 5px;
+    border: 1px solid @border@;
     border-radius: 99px;
-    color: @muted@;
+    background-color: @raised@;
+    color: @value@;
 }
 
 .isl-icon-btn:hover,
 .isl-icon-btn:focus {
-    color: @text@;
     background-color: @hover@;
+    color: @text@;
+    border-color: @border_open@;
+}
+
+.isl-icon-btn:focus {
+    border-color: @text@;
+}
+
+/* ---- Island and Pulse: collapsible dashboard ---- */
+
+.isl-dashboard {
+    spacing: 16px;
+}
+
+.isl-side-usage {
+    width: 272px;
+    margin-top: 0;
+    padding-top: 0;
+    border-top: 0;
+    padding-left: 16px;
+    border-left: 1px solid @border@;
+    spacing: 14px;
+}
+
+.isl-bank {
+    spacing: 12px;
+    padding: 12px;
+    background-color: @raised@;
+    border-radius: 14px;
+}
+
+.isl-big-rings {
+    spacing: 8px;
+}
+
+.isl-big-ring {
+    spacing: 6px;
+}
+
+.isl-ring-value {
+    color: @text@;
+    font-size: 1.03em;
+}
+
+.isl-plan {
+    padding: 10px;
+    spacing: 10px;
+    background-color: @raised@;
+    border-radius: 13px;
+}
+
+.isl-plan .isl-ring-value {
+    font-size: 0.9em;
+}
+
+.isl-plan .isl-chip,
+.isl-cell .isl-chip {
+    background-color: @bg@;
+    padding: 1px 5px;
+}
+
+.isl-wave {
+    spacing: 4px;
+    padding: 6px 12px 9px;
+    background-color: @raised@;
+    border-radius: 12px;
+}
+
+.isl-wave-value {
+    font-size: 1.45em;
+    font-weight: bold;
+}
+
+.isl-layout-pulse .isl-plans {
+    spacing: 18px;
+}
+
+.isl-layout-pulse .isl-meter-value {
+    font-size: 1.1em;
+}
+
+/* ---- Meters: slim levels beneath the common plot ---- */
+
+.isl-layout-meters .isl-col,
+.isl-layout-meters .isl-usage,
+.isl-layout-meters .isl-plans {
+    spacing: 7px;
+}
+
+.isl-layout-meters .isl-bank {
+    padding: 8px 10px;
+    border-radius: 10px;
+}
+
+.isl-layout-meters .isl-dot {
+    width: 4px;
+    height: 12px;
+    border-radius: 2px;
+}
+
+/* ---- Ticker: a ruled ledger ---- */
+
+.isl-layout-ticker .isl-col,
+.isl-layout-ticker .isl-plans {
+    spacing: 0;
+}
+
+.isl-layout-ticker .isl-col-head {
+    padding: 4px 9px;
+    background-color: @raised@;
+    border-radius: 6px;
+}
+
+.isl-layout-ticker .isl-col-title {
+    font-size: 0.95em;
+}
+
+.isl-layout-ticker .isl-usage {
+    border-top: 0;
+    padding-top: 2px;
+    spacing: 4px;
+}
+
+.isl-trow {
+    padding: 7px 9px;
+    border-bottom: 1px solid @border@;
+    spacing: 12px;
+}
+
+.isl-tname {
+    min-width: 82px;
+}
+
+.isl-tname .isl-dot {
+    border-radius: 1px;
+}
+
+.isl-layout-ticker .isl-note {
+    padding: 7px 9px 0;
+}
+
+/* ---- Pillars: one tile per reading ---- */
+
+.isl-board-row {
+    spacing: 8px;
+}
+
+.isl-cell {
+    padding: 11px;
+    spacing: 5px;
+    border-radius: 12px;
+    background-color: @raised@;
+}
+
+.isl-big {
+    font-size: 1.8em;
+    font-weight: bold;
+    text-align: left;
+}
+
+/* ---- Segments: mixing console ---- */
+
+.isl-layout-segments .isl-col,
+.isl-layout-segments .isl-plans {
+    spacing: 6px;
+}
+
+.isl-layout-segments .isl-dot {
+    border-radius: 0;
+    width: 4px;
+    height: 12px;
+}
+
+.isl-channel {
+    background-color: @raised@;
+    padding: 6px 10px;
+    border-radius: 6px;
+    spacing: 2px;
+}
+
+.isl-strip {
+    spacing: 14px;
+}
+
+.isl-layout-segments .isl-meter {
+    spacing: 3px;
 }

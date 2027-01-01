@@ -46,7 +46,7 @@ pub struct TopbarService {
 }
 
 enum Request {
-    Apply(TopbarSettings),
+    Apply(Box<TopbarSettings>),
     Check {
         disable: Option<String>,
         reply: mpsc::Sender<Result<Vec<TopbarConflict>>>,
@@ -86,7 +86,7 @@ impl TopbarService {
 
     pub fn apply(&self, settings: TopbarSettings) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Request::Apply(settings));
+            let _ = tx.send(Request::Apply(Box::new(settings)));
         }
     }
 
@@ -130,7 +130,7 @@ fn run(rx: &mpsc::Receiver<Request>, status: &Mutex<TopbarStatus>, mut current: 
         };
         match next {
             Ok(Request::Apply(settings)) => {
-                current = settings;
+                current = *settings;
                 pending = true;
             }
             Ok(Request::Check { disable, reply }) => {
@@ -313,6 +313,8 @@ fn turn_off() -> Result<()> {
 
 /// Write every file whose content differs; true when one did.
 fn install(dir: &Path, s: &TopbarSettings) -> Result<bool> {
+    // Startup also reads hand-edited TOML, without a SetConfig round trip.
+    hako_core::topbar::validate(s).map_err(anyhow::Error::msg)?;
     check_destination(dir)?;
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let mut changed = false;
@@ -337,7 +339,7 @@ fn render(s: &TopbarSettings) -> Vec<(&'static str, String)> {
     let colors = colors(s);
     let mut files: Vec<_> = SOURCES.iter().map(|&(n, t)| (n, t.to_string())).collect();
     files.insert(0, ("metadata.json", metadata()));
-    files.push(("stylesheet.css", stylesheet(&colors)));
+    files.push(("stylesheet.css", stylesheet(s, &colors)));
     files.push(("settings.json", settings_json(s, &colors)));
     files
 }
@@ -347,19 +349,33 @@ fn metadata() -> String {
     let doc = serde_json::json!({
         "uuid": UUID,
         "name": "hako top bar",
-        "description": "CPU, RAM and GPU rings around the clock, with AI plan usage. Managed by hako.",
+        "description": "System readings, history and optional AI plan usage around the clock. Managed by hako.",
         "shell-version": versions,
         "version": 1,
     });
     format!("{doc:#}\n")
 }
 
-fn stylesheet(colors: &BTreeMap<&str, String>) -> String {
-    colors
-        .iter()
-        .fold(STYLESHEET.to_string(), |css, (name, hex)| {
-            css.replace(&format!("@{name}@"), hex)
-        })
+fn stylesheet(s: &TopbarSettings, colors: &BTreeMap<&str, String>) -> String {
+    let font = match s.font.as_str() {
+        "sans" => "sans-serif",
+        "serif" => "serif",
+        _ => "\"Ubuntu Sans Mono\", monospace",
+    };
+    let mut css = STYLESHEET.replace("@font@", font);
+    for (name, hex) in colors {
+        css = css.replace(&format!("@{name}@"), hex);
+    }
+    for (name, ..) in hako_core::topbar::SIZES {
+        let value = s.size(name);
+        let text = if name == "size" {
+            format!("0.{value}em")
+        } else {
+            value.to_string()
+        };
+        css = css.replace(&format!("@{name}@"), &text);
+    }
+    css
 }
 
 fn settings_json(s: &TopbarSettings, colors: &BTreeMap<&str, String>) -> String {
@@ -375,6 +391,13 @@ fn settings_json(s: &TopbarSettings, colors: &BTreeMap<&str, String>) -> String 
         "warn_at": s.warn_at,
         "crit_at": s.crit_at,
         "layout": layout(&s.layout).id,
+        "sheet": s.dropdown().id,
+        "clock": s.clock,
+        "chart": s.chart,
+        "details": s.details,
+        "disk": s.disk,
+        "network": s.network,
+        "alert_rules": s.alert_rules,
         "colors": colors,
     });
     format!("{doc:#}\n")
@@ -561,9 +584,36 @@ mod tests {
                 theme: t.id.into(),
                 ..TopbarSettings::default()
             };
-            let css = stylesheet(&colors(&s));
+            let css = stylesheet(&s, &colors(&s));
             assert!(!css.contains('@'), "{}: {css}", t.id);
             assert!(css.contains(t.palette.bg), "{}", t.id);
+        }
+    }
+
+    #[test]
+    fn custom_styles_reach_the_sheet_and_the_bar() {
+        let s = TopbarSettings {
+            theme: "custom".into(),
+            custom_base: "paper".into(),
+            custom_colors: [("bg".into(), "#fafbef".into())].into(),
+            font: "serif".into(),
+            sizing: [
+                ("size".into(), 93),
+                ("gap".into(), 17),
+                ("sheet_radius".into(), 29),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let css = stylesheet(&s, &colors(&s));
+        for declaration in [
+            "background-color: #fafbef;",
+            "font-family: serif;",
+            "font-size: 0.93em;",
+            "spacing: 17px;",
+            "border-radius: 29px;",
+        ] {
+            assert!(css.contains(declaration), "{declaration}");
         }
     }
 
@@ -581,6 +631,21 @@ mod tests {
             enabled: true,
             theme: "paper".into(),
             layout: "pillars".into(),
+            sheet: "pulse".into(),
+            network: true,
+            disk: true,
+            clock: "right".into(),
+            chart: "line".into(),
+            details: false,
+            alert_rules: [(
+                "gpu".into(),
+                hako_core::topbar::AlertRule {
+                    enabled: true,
+                    warn_at: 60,
+                    crit_at: 80,
+                },
+            )]
+            .into(),
             gpu: false,
             ai_plans: true,
             grok: false,
@@ -594,6 +659,13 @@ mod tests {
         assert_eq!(settings["gpu"], false);
         assert_eq!(settings["ai_plans"], true);
         assert_eq!(settings["layout"], "pillars");
+        assert_eq!(settings["sheet"], "pulse");
+        assert_eq!(settings["clock"], "right");
+        assert_eq!(settings["chart"], "line");
+        assert_eq!(settings["details"], false);
+        assert_eq!(settings["network"], true);
+        assert_eq!(settings["disk"], true);
+        assert_eq!(settings["alert_rules"]["gpu"]["crit_at"], 80);
         assert_eq!(settings["colors"]["track"], "#000000");
         assert_eq!(settings["colors"]["cpu"], "#123456");
         assert_eq!(settings["colors"]["claude"], "#df8a68");
@@ -614,6 +686,10 @@ mod tests {
         assert!(!install(&dir, &s).unwrap());
         s.theme = "nord".into();
         assert!(install(&dir, &s).unwrap());
+        s.custom_colors.insert("bg".into(), "#fff;".into());
+        assert!(install(&dir, &s).is_err());
+        s.custom_colors.clear();
+        assert!(!install(&dir, &s).unwrap());
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(dir.join("fetch-ai-usage.sh"))
             .unwrap()

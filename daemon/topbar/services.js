@@ -86,20 +86,42 @@ export function readSettings() {
     const flag = (value, fallback) => typeof value === 'boolean' ? value : fallback;
     const percent = (value, fallback) =>
         Number.isInteger(value) && value >= 1 && value <= 100 ? value : fallback;
-    const warnAt = percent(settings.warn_at, 80);
+    const warnAt = Math.min(99, percent(settings.warn_at, 80));
+    const critAt = Math.max(warnAt + 1, percent(settings.crit_at, 95));
+    const alertRules = {};
+    for (const key of ['cpu', 'memory', 'gpu', 'disk', ...AI_PROVIDERS.map(p => p.id)]) {
+        const rule = settings.alert_rules?.[key];
+        if (!rule || typeof rule !== 'object')
+            continue;
+        const warn = Math.min(99, percent(rule.warn_at, warnAt));
+        alertRules[key] = {
+            enabled: flag(rule.enabled, true),
+            warn_at: warn,
+            crit_at: Math.max(warn + 1, percent(rule.crit_at, critAt)),
+        };
+    }
+    const layout = typeof settings.layout === 'string' ? settings.layout : '';
     return {
         cpu: flag(settings.cpu, true),
         memory: flag(settings.memory, true),
         gpu: flag(settings.gpu, true),
+        disk: flag(settings.disk, false),
+        network: flag(settings.network, false),
+        details: flag(settings.details, true),
         ai_plans: flag(settings.ai_plans, false),
         claude: flag(settings.claude, true),
         grok: flag(settings.grok, true),
         chatgpt: flag(settings.chatgpt, true),
         alerts: flag(settings.alerts, true),
         warn_at: warnAt,
-        crit_at: Math.max(warnAt + 1, percent(settings.crit_at, 95)),
-        layout: typeof settings.layout === 'string' ? settings.layout : '',
-        colors: settings.colors && typeof settings.colors === 'object' ? settings.colors : {},
+        crit_at: critAt,
+        alert_rules: alertRules,
+        layout,
+        sheet: typeof settings.sheet === 'string' ? settings.sheet : layout,
+        clock: ['left', 'center', 'right'].includes(settings.clock) ? settings.clock : 'auto',
+        chart: ['line', 'area'].includes(settings.chart) ? settings.chart : 'auto',
+        colors: Object.fromEntries(Object.entries(settings.colors ?? {}).filter(
+            ([, hex]) => typeof hex === 'string' && /^#[0-9a-f]{6}$/i.test(hex))),
     };
 }
 

@@ -1,6 +1,6 @@
 //! Top bar page: the GNOME Shell capsule hakod installs. Off, the page
-//! explains it; on, tabs customise it: Style (layout, theme), Readings (what
-//! the bar shows, each reading's colour) and Alerts (when readings tint).
+//! explains it; on, the editor previews the bar and dropdown side by side
+//! with the layout, colour, sizing, reading and alert controls.
 //! Edits are `AppSettings::topbar` changes sent with `SetConfig`; what
 //! GNOME made of them comes back in `HubState::topbar`.
 
@@ -9,9 +9,7 @@ use crate::widgets;
 use crate::{HakoAppUi, UiCommand};
 use egui::ecolor::HsvaGamma;
 use egui::{pos2, vec2, Color32, Rect, Sense, Stroke, Ui};
-use hako_core::topbar::{
-    TopbarConflict, TopbarSettings, TopbarState, TopbarStatus, COLOR_KEYS, LAYOUTS, THEMES,
-};
+use hako_core::topbar::{TopbarConflict, TopbarSettings, TopbarState, TopbarStatus};
 use std::collections::BTreeMap;
 
 fn hex(s: &str) -> Color32 {
@@ -32,186 +30,9 @@ pub fn icon_topbar(p: &egui::Painter, r: Rect, c: Color32) {
     }
 }
 
-/// The colours a capsule preview needs: the theme with the user's colours.
-struct Look {
-    bg: Color32,
-    border: Color32,
-    value: Color32,
-    track: Color32,
-    readings: Vec<Color32>,
-    system_count: usize,
-}
-
-impl Look {
-    fn of(s: &TopbarSettings) -> Self {
-        let c = hako_core::topbar::colors(s);
-        let get = |k: &str| hex(&c[k]);
-        let mut readings = Vec::new();
-        for (on, key) in [(s.cpu, "cpu"), (s.memory, "memory"), (s.gpu, "gpu")] {
-            if on {
-                readings.push(get(key));
-            }
-        }
-        let system_count = readings.len();
-        if s.ai_plans {
-            for (on, key) in [
-                (s.claude, "claude"),
-                (s.grok, "grok"),
-                (s.chatgpt, "chatgpt"),
-            ] {
-                if on {
-                    readings.push(get(key));
-                }
-            }
-        }
-        Look {
-            bg: get("bg"),
-            border: get("border"),
-            value: get("value"),
-            track: get("track").gamma_multiply(0.13),
-            readings,
-            system_count,
-        }
-    }
-}
-
-/// The capsule in miniature: a pill in the look's colours, its readings
-/// drawn the way the layout draws them.
-fn preview(p: &egui::Painter, rect: Rect, look: &Look, layout: &str) {
-    let pill = Rect::from_center_size(rect.center(), vec2(rect.width() - 24.0, 26.0));
-    p.rect_filled(pill, 13.0, look.bg);
-    p.rect_stroke(
-        pill,
-        13.0,
-        Stroke::new(1.0_f32, look.border),
-        egui::StrokeKind::Inside,
-    );
-    let y = pill.center().y;
-    let layout = hako_core::topbar::layout(layout).id;
-    let empty = look.readings.is_empty();
-    let clock_at = if layout == "ticker" {
-        0
-    } else if empty {
-        1
-    } else {
-        look.system_count
-    };
-    let count = look.readings.len().max(1) as f32;
-    let step = if empty {
-        36.0
-    } else {
-        ((pill.width() - 44.0) / count).min(24.0)
-    };
-    let start = pill.center().x - (step * count + 34.0) / 2.0;
-    let reading_x =
-        |i: usize| start + (i as f32 + 0.5) * step + if i < clock_at { 0.0 } else { 34.0 };
-    let block = |x: f32, y: f32, w: f32, h: f32, color: Color32| {
-        p.rect_filled(
-            Rect::from_min_size(pos2(x, y), vec2(w, h)),
-            h.min(w) / 2.0,
-            color,
-        );
-    };
-    block(
-        start + clock_at as f32 * step + 4.0,
-        y - 2.5,
-        26.0,
-        5.0,
-        look.value,
-    );
-    if empty {
-        p.text(
-            pos2(reading_x(0), y),
-            egui::Align2::CENTER_CENTER,
-            "hako",
-            egui::FontId::proportional(11.0),
-            look.value,
-        );
-    }
-    for (i, &color) in look.readings.iter().enumerate() {
-        let x = reading_x(i);
-        let share = [0.3, 0.55, 0.8][i % 3];
-        match layout {
-            "meters" => {
-                let x = x - 6.0;
-                block(x + 1.0, y - 6.0, 10.0, 4.0, look.value);
-                block(x, y + 3.0, 12.0, 2.0, look.track);
-                block(x, y + 3.0, 12.0 * share, 2.0, color);
-            }
-            "ticker" => {
-                let x = x - 9.0;
-                block(x, y - 2.0, 9.0, 4.0, color);
-                block(x + 11.0, y - 2.0, 7.0, 4.0, look.value);
-            }
-            "pillars" => {
-                let x = x - 1.5;
-                block(x, y - 6.0, 3.0, 12.0, look.track);
-                block(x, y + 6.0 - 12.0 * share, 3.0, 12.0 * share, color);
-            }
-            _ => {
-                let center = pos2(x, y);
-                p.circle_stroke(center, 6.0, Stroke::new(2.0_f32, look.track));
-                let arc: Vec<_> = (0..=16)
-                    .map(|k| {
-                        let a = -std::f32::consts::FRAC_PI_2
-                            + std::f32::consts::TAU * share * k as f32 / 16.0;
-                        center + 6.0 * vec2(a.cos(), a.sin())
-                    })
-                    .collect();
-                p.add(egui::Shape::line(arc, Stroke::new(2.0_f32, color)));
-            }
-        }
-    }
-}
-
-/// Cards with a capsule preview and a label; a click selects `id`.
-fn picker_grid(
-    ui: &mut Ui,
-    items: &[(&'static str, &'static str)],
-    current: &str,
-    selected: &mut String,
-    draw: impl Fn(&egui::Painter, Rect, &str),
-) {
-    widgets::tile_grid(ui, items, 168.0, |ui, &(id, name), w| {
-        let active = id == current;
-        let (rect, resp) = ui.allocate_exact_size(vec2(w, 84.0), egui::Sense::click());
-        resp.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), active, name)
-        });
-        let hot = ui
-            .ctx()
-            .animate_bool_with_time(resp.id, resp.hovered(), 0.12);
-        let p = ui.painter();
-        let shot = Rect::from_min_size(rect.min, vec2(w, 52.0));
-        p.rect_filled(shot, theme::INSET_RADIUS, pal().stage);
-        draw(p, shot, id);
-        let ring = if active {
-            pal().accent
-        } else {
-            pal().border.lerp_to_gamma(pal().border_hi, hot)
-        };
-        p.rect_stroke(
-            shot,
-            theme::INSET_RADIUS,
-            Stroke::new(if active { 2.0_f32 } else { 1.0 }, ring),
-            egui::StrokeKind::Inside,
-        );
-        p.text(
-            pos2(rect.left() + 2.0, shot.bottom() + 16.0),
-            egui::Align2::LEFT_CENTER,
-            name,
-            egui::TextStyle::Button.resolve(ui.style()),
-            if active { pal().text } else { pal().text_muted },
-        );
-        widgets::feedback(ui, &resp, rect, theme::INSET_RADIUS.into());
-        if resp
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-        {
-            *selected = id.into();
-        }
-    });
-}
+mod editor;
+mod preview;
+use preview::Look;
 
 /// Swatches offered for every reading: bright enough for a dark bar, with
 /// distinct hues.
@@ -246,19 +67,36 @@ fn color_button(
 ) {
     let current = colors.get(key).cloned().unwrap_or_else(|| default.into());
     let custom = colors.contains_key(key);
-    let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(vec2(94.0, 30.0), Sense::click());
     let hot = ui
         .ctx()
         .animate_bool_with_time(resp.id, resp.hovered(), 0.12);
     let p = ui.painter();
-    p.circle_filled(r.center(), 8.0 + hot, hex(&current));
-    if !pal().dark {
-        p.circle_stroke(r.center(), 8.0 + hot, Stroke::new(1.0_f32, pal().border_hi));
-    }
+    p.rect(
+        r,
+        7.0,
+        pal().bg,
+        Stroke::new(1.0_f32, pal().border.lerp_to_gamma(pal().text_muted, hot)),
+        egui::StrokeKind::Inside,
+    );
+    let at = r.left_center() + vec2(15.0, 0.0);
+    p.circle(
+        at,
+        7.5,
+        hex(&current),
+        Stroke::new(1.0_f32, pal().border_hi),
+    );
     if custom {
-        p.circle_stroke(r.center(), 12.0, Stroke::new(1.5_f32, pal().text_muted));
+        p.circle_stroke(at, 10.0, Stroke::new(1.0_f32, pal().text_muted));
     }
-    widgets::feedback(ui, &resp, r, 13.0);
+    p.text(
+        at + vec2(14.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        current.to_ascii_uppercase(),
+        egui::FontId::monospace(12.0),
+        pal().text,
+    );
+    widgets::feedback(ui, &resp, r, 7.0);
     let resp = resp
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(format!("{name} color"));
@@ -267,6 +105,10 @@ fn color_button(
     });
     let popup = ui.id().with(("color", key));
     let draft_id = popup.with("draft");
+    let text_id = popup.with("hex");
+    if resp.clicked() {
+        ui.data_mut(|m| m.remove_temp::<String>(text_id));
+    }
     egui::Popup::from_toggle_button_response(&resp)
         .id(popup)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -312,6 +154,7 @@ fn color_button(
                             .clicked()
                         {
                             set_color(colors, key, (*sw).into(), default);
+                            ui.data_mut(|m| m.remove_temp::<String>(text_id));
                         }
                     }
                 });
@@ -322,16 +165,41 @@ fn color_button(
                 .data(|m| m.get_temp::<HsvaGamma>(draft_id))
                 .unwrap_or_else(|| HsvaGamma::from(egui::Rgba::from(hex(&current))));
             if hsv_picker(ui, &mut hsv) {
-                ui.ctx().data_mut(|m| m.insert_temp(draft_id, hsv));
+                ui.ctx().data_mut(|m| {
+                    m.insert_temp(draft_id, hsv);
+                    m.remove_temp::<String>(text_id);
+                });
             }
             let c = Color32::from(egui::Rgba::from(hsv));
             ui.add_space(theme::SPACE_SM);
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(to_hex(c))
-                        .monospace()
-                        .color(pal().text_muted),
+                let mut input = ui
+                    .data(|m| m.get_temp::<String>(text_id))
+                    .unwrap_or_else(|| to_hex(c));
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut input)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(85.0)
+                        .hint_text("#rrggbb"),
                 );
+                if field.changed() {
+                    ui.data_mut(|m| m.insert_temp(text_id, input.clone()));
+                }
+                if field.lost_focus() {
+                    let digits = input.trim().strip_prefix('#').unwrap_or(input.trim());
+                    if !ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        && digits.len() == 6
+                        && digits.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        set_color(
+                            colors,
+                            key,
+                            format!("#{}", digits.to_ascii_lowercase()),
+                            default,
+                        );
+                    }
+                    ui.data_mut(|m| m.remove_temp::<String>(text_id));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add_enabled(custom, egui::Button::new("Theme color"))
@@ -443,20 +311,45 @@ fn hsv_picker(ui: &mut Ui, hsv: &mut HsvaGamma) -> bool {
     changed
 }
 
-/// A percent slider that only writes `value` on release.
-fn percent_slider(ui: &mut Ui, id: egui::Id, value: &mut u8, range: std::ops::RangeInclusive<u8>) {
+/// Commit once per gesture: every write reloads the extension.
+fn slider(
+    ui: &mut Ui,
+    key: &str,
+    value: &mut u8,
+    range: std::ops::RangeInclusive<u8>,
+    suffix: &str,
+) {
+    let id = ui.id().with(key);
     let mut v = ui
         .ctx()
         .data(|m| m.get_temp::<f32>(id))
         .unwrap_or(f32::from(*value));
     let (lo, hi) = (f32::from(*range.start()), f32::from(*range.end()));
     v = v.clamp(lo, hi);
-    widgets::readout(ui, format!("{}%", v.round() as u8), theme::VALUE_W);
-    let s = egui::Slider::new(&mut v, lo..=hi)
+    widgets::readout(ui, format!("{}{suffix}", v.round() as u8), 40.0);
+    let scale = if suffix == "%" && key != "size" {
+        0.0..=100.0
+    } else {
+        lo..=hi
+    };
+    let fraction = widgets::fraction(v, *scale.start(), *scale.end(), false);
+    let s = egui::Slider::new(&mut v, scale)
         .show_value(false)
         .step_by(1.0)
         .clamping(egui::SliderClamping::Always);
-    let resp = widgets::slider(ui, s, theme::SLIDER_W);
+    let resp = widgets::slider(
+        ui,
+        s,
+        (ui.available_width() - 8.0).clamp(
+            112.0,
+            if matches!(key, "warning" | "critical") {
+                170.0
+            } else {
+                theme::SLIDER_W
+            },
+        ),
+    );
+    v = v.clamp(lo, hi);
     if resp.changed() {
         ui.ctx().data_mut(|m| m.insert_temp(id, v));
     }
@@ -464,273 +357,23 @@ fn percent_slider(ui: &mut Ui, id: egui::Id, value: &mut u8, range: std::ops::Ra
         *value = v.round() as u8;
         ui.ctx().data_mut(|m| m.remove_temp::<f32>(id));
     }
-    widgets::knob(ui, &resp, widgets::fraction(v, lo, hi, false));
-}
-
-/// What a reading row offers: its colour, and (for capsule readings) the
-/// switch that puts it in the bar.
-fn reading_row(
-    ui: &mut Ui,
-    key: &str,
-    hint: Option<&str>,
-    in_bar: Option<&mut bool>,
-    t: &mut BTreeMap<String, String>,
-    defaults: &BTreeMap<&'static str, String>,
-) {
-    let name = COLOR_KEYS
-        .iter()
-        .find(|(k, _)| *k == key)
-        .map_or(key, |(_, n)| n);
-    widgets::row(ui, name, hint, |ui| {
-        match in_bar {
-            Some(on) => {
-                let resp = widgets::switch(ui, on);
-                let on = *on;
-                resp.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::WidgetType::Checkbox,
-                        true,
-                        on,
-                        format!("Show {name} in the bar"),
-                    )
-                });
-            }
-            // Keeps the colour dots in one column.
-            None => {
-                ui.allocate_exact_size(vec2(40.0, 22.0), Sense::hover());
-            }
-        }
-        ui.add_space(theme::SPACE_SM);
-        color_button(ui, key, name, t, &defaults[key]);
-    });
+    widgets::knob(ui, &resp, fraction);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum TopbarTab {
     Style,
+    Tune,
     Readings,
     Alerts,
 }
 
-const TABS: [(TopbarTab, &str); 3] = [
+const TABS: [(TopbarTab, &str); 4] = [
     (TopbarTab::Style, "Style"),
+    (TopbarTab::Tune, "Fine tune"),
     (TopbarTab::Readings, "Readings"),
     (TopbarTab::Alerts, "Alerts"),
 ];
-
-fn style_tab(ui: &mut Ui, t: &mut TopbarSettings) {
-    let layout = hako_core::topbar::layout(&t.layout);
-    // The style cards illustrate the layout even with all readings hidden.
-    let base = TopbarSettings {
-        theme: t.theme.clone(),
-        colors: t.colors.clone(),
-        ..Default::default()
-    };
-    let look = Look::of(&base);
-    widgets::section(
-        ui,
-        "Layout",
-        |_| {},
-        |ui| {
-            let items: Vec<_> = LAYOUTS.iter().map(|l| (l.id, l.label)).collect();
-            picker_grid(ui, &items, layout.id, &mut t.layout, |p, r, id| {
-                preview(p, r, &look, id)
-            });
-            ui.label(egui::RichText::new(layout.blurb).color(pal().text_muted));
-        },
-    );
-    let layout = hako_core::topbar::layout(&t.layout).id;
-    widgets::section(
-        ui,
-        "Theme",
-        |_| {},
-        |ui| {
-            let items: Vec<_> = THEMES.iter().map(|t| (t.id, t.label)).collect();
-            let current = hako_core::topbar::theme(&t.theme).id;
-            picker_grid(ui, &items, current, &mut t.theme, |p, r, id| {
-                let s = TopbarSettings {
-                    theme: id.into(),
-                    ..base.clone()
-                };
-                preview(p, r, &Look::of(&s), layout)
-            });
-            if !t.colors.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("Your reading colors stay on every theme.")
-                            .color(pal().text_muted),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if widgets::button(ui, "Use theme colors").clicked() {
-                            t.colors.clear();
-                        }
-                    });
-                });
-            }
-        },
-    );
-}
-
-fn readings_tab(ui: &mut Ui, t: &mut TopbarSettings) {
-    let defaults = hako_core::topbar::colors(&TopbarSettings {
-        colors: BTreeMap::new(),
-        ..t.clone()
-    });
-    widgets::section(
-        ui,
-        "System",
-        |_| {},
-        |ui| {
-            widgets::hint(
-                ui,
-                "Switches choose what the bar shows. The dropdown shows everything.",
-            );
-            reading_row(ui, "cpu", None, Some(&mut t.cpu), &mut t.colors, &defaults);
-            widgets::divider(ui);
-            reading_row(
-                ui,
-                "memory",
-                None,
-                Some(&mut t.memory),
-                &mut t.colors,
-                &defaults,
-            );
-            widgets::divider(ui);
-            reading_row(
-                ui,
-                "gpu",
-                Some("NVIDIA, AMD or Intel"),
-                Some(&mut t.gpu),
-                &mut t.colors,
-                &defaults,
-            );
-            widgets::divider(ui);
-            reading_row(
-                ui,
-                "network",
-                Some("Dropdown only"),
-                None,
-                &mut t.colors,
-                &defaults,
-            );
-            widgets::divider(ui);
-            reading_row(
-                ui,
-                "disk",
-                Some("Dropdown only"),
-                None,
-                &mut t.colors,
-                &defaults,
-            );
-        },
-    );
-    let mut plans = t.ai_plans;
-    widgets::section(
-        ui,
-        "AI plans",
-        |ui| {
-            let resp = widgets::switch(ui, &mut plans);
-            resp.widget_info(|| {
-                egui::WidgetInfo::selected(
-                    egui::WidgetType::Checkbox,
-                    true,
-                    plans,
-                    "Show AI plan usage",
-                )
-            });
-        },
-        |ui| {
-            if !t.ai_plans {
-                widgets::hint(
-                    ui,
-                    "Claude, Grok and ChatGPT usage, read through their own CLIs with the logins already on this computer.",
-                );
-                return;
-            }
-            widgets::hint(
-                ui,
-                "Read through the claude, grok and codex CLIs every 5 minutes.",
-            );
-            reading_row(
-                ui,
-                "claude",
-                None,
-                Some(&mut t.claude),
-                &mut t.colors,
-                &defaults,
-            );
-            widgets::divider(ui);
-            reading_row(
-                ui,
-                "grok",
-                None,
-                Some(&mut t.grok),
-                &mut t.colors,
-                &defaults,
-            );
-            widgets::divider(ui);
-            reading_row(
-                ui,
-                "chatgpt",
-                None,
-                Some(&mut t.chatgpt),
-                &mut t.colors,
-                &defaults,
-            );
-        },
-    );
-    t.ai_plans = plans;
-}
-
-fn alerts_tab(ui: &mut Ui, t: &mut TopbarSettings) {
-    let defaults = hako_core::topbar::colors(&TopbarSettings {
-        colors: BTreeMap::new(),
-        ..t.clone()
-    });
-    let mut on = t.alerts;
-    widgets::section(
-        ui,
-        "High readings",
-        |ui| {
-            let resp = widgets::switch(ui, &mut on);
-            resp.widget_info(|| {
-                egui::WidgetInfo::selected(
-                    egui::WidgetType::Checkbox,
-                    true,
-                    on,
-                    "Highlight high readings",
-                )
-            });
-        },
-        |ui| {
-            if !t.alerts {
-                widgets::hint(
-                    ui,
-                    "Off: every reading keeps its own color, however high it gets.",
-                );
-                return;
-            }
-            widgets::hint(
-                ui,
-                "From these levels a reading takes the alert color, in the bar and the dropdown.",
-            );
-            let warn_max = t.crit_at.saturating_sub(1).max(1);
-            widgets::row(ui, "Warning", None, |ui| {
-                percent_slider(ui, ui.id().with("warn_at"), &mut t.warn_at, 1..=warn_max);
-                ui.add_space(theme::SPACE_MD);
-                color_button(ui, "warn", "Warning", &mut t.colors, &defaults["warn"]);
-            });
-            widgets::divider(ui);
-            let crit_min = t.warn_at + 1;
-            widgets::row(ui, "Critical", None, |ui| {
-                percent_slider(ui, ui.id().with("crit_at"), &mut t.crit_at, crit_min..=100);
-                ui.add_space(theme::SPACE_MD);
-                color_button(ui, "crit", "Critical", &mut t.colors, &defaults["crit"]);
-            });
-        },
-    );
-    t.alerts = on;
-}
 
 fn conflict_row(ui: &mut Ui, conflict: &TopbarConflict, out: &mut Vec<UiCommand>) {
     let id = ui.id().with((&conflict.uuid, &conflict.name));
@@ -784,9 +427,10 @@ impl HakoAppUi {
     }
 
     /// Title, status and switch. Off, it explains the feature; on, it
-    /// collapses to one line with a live preview of the bar.
+    /// collapses to one line. Narrow windows keep the bar sample here.
     fn topbar_header(&self, ui: &mut Ui, draft: &mut TopbarSettings, can_toggle: bool) {
         let on = draft.enabled;
+        let compact = ui.available_width() < editor::TWO_COLUMNS;
         let t = ui
             .ctx()
             .animate_bool_with_time(egui::Id::new("topbar_header"), on, theme::ANIM);
@@ -810,11 +454,14 @@ impl HakoAppUi {
                         )
                     });
                 });
-                if on {
+                if on && compact {
                     ui.add_space(theme::SPACE_MD);
-                    let (r, _) = ui.allocate_exact_size(vec2(190.0, 40.0), Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width().min(310.0), 40.0),
+                        Sense::hover(),
+                    );
                     let look = Look::of(draft);
-                    preview(&ui.painter().with_clip_rect(r), r, &look, &draft.layout);
+                    look.bar(&ui.painter().with_clip_rect(r), r, None, false);
                 }
             });
         });
@@ -951,12 +598,7 @@ impl HakoAppUi {
             ui.add_space(theme::SPACE_LG);
             widgets::transition_in(ui, "topbar_tab", tab);
             ui.add_enabled_ui(usable, |ui| {
-                let t = &mut draft.topbar;
-                match tab {
-                    TopbarTab::Style => style_tab(ui, t),
-                    TopbarTab::Readings => readings_tab(ui, t),
-                    TopbarTab::Alerts => alerts_tab(ui, t),
-                }
+                editor::show(ui, tab, &mut draft.topbar);
             });
         }
 

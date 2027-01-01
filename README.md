@@ -264,15 +264,29 @@ shortcuts and scripts.
 
 ### A top bar for GNOME
 
-**Desktop → Top bar** puts CPU, RAM and GPU rings around the GNOME clock.
-Click them for the last 5 minutes, network speed and disk use. Pick one of
-four layouts (rings, level bars, a text ticker or bare level columns, each
-with its own dropdown) and one of seven themes, then give each reading its
-own colour, choose which readings show in the bar and when high readings
-turn to the warning or critical colour, and optionally add your Claude, Grok
-and ChatGPT plan usage (read through the `claude`, `grok` and `codex` CLIs
-with the logins already on your computer). It needs GNOME Shell 48 to 50; on other desktops the page says so.
-The first time you turn it on, GNOME may ask you to log out and back in once.
+**Desktop → Top bar** puts system readings around the GNOME clock. Click the
+readings for five minutes of history, network speed and disk use. The clock
+still opens the calendar. Requires GNOME Shell 48 to 50. The first time you
+turn it on, you may need to log out and back in once.
+
+- **Style** previews your choices with sample data. Pair any bar with any
+  dropdown: Island (dials), Meters (levels), Ticker (labelled table), Pillars
+  (tiles), Pulse (live traces) or Segments (LED strips). **Match bar** keeps
+  them together. Choose the clock position and one of nine themes, or select
+  **Custom** to start from a preset and edit surfaces, borders and typography
+  colours. **All themes** lets you try presets without losing your custom one.
+- **Fine tune** adjusts corners, gaps, padding, border width, number size and
+  font, chart fills and secondary details. **Reset sizes** restores each
+  layout’s proportions. Styling is scoped to hako, not arbitrary Shell CSS.
+- **Readings** puts CPU, RAM, GPU, disk, network or AI usage in the bar.
+  The dropdown still shows every available reading. Click a colour to pick a
+  swatch or enter `#rrggbb`. Reading colours stay across themes. Optional
+  Claude, Grok and ChatGPT usage comes from the `claude`, `grok` and `codex`
+  CLIs with the logins already on this computer.
+- **Alerts** tints percentages at the warning and critical levels. Use shared
+  thresholds, set a custom pair or turn tinting off for an individual reading.
+  **Test level** affects the preview only. These are visual cues, not desktop
+  notifications.
 
 If another enabled extension may also move the clock, hako lists it by name
 and ID before enabling the top bar. Leave hako off to keep your current setup,

@@ -1,3 +1,4 @@
+import Cairo from 'cairo';
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import Pango from 'gi://Pango';
@@ -7,10 +8,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 // Cairo colours: `enable()` fills them from settings.json (the theme hakod
-// picked, with the user's colours on top); stylesheet.css is written by hakod
-// with the same colours. ALERTS: the tint thresholds, null when off.
-let COLORS = {};
-let ALERTS = null;
+// picked, with the user's colours on top); stylesheet.css uses the same colours.
 const COLOR_DEFAULTS = {
     bg: '#111318',
     hover: '#22252c',
@@ -27,6 +25,8 @@ const COLOR_DEFAULTS = {
     crit: '#ff756b',
     track: '#ffffff',
 };
+let COLORS = COLOR_DEFAULTS;
+let ALERTS = null;
 const LINE_CAP_ROUND = 1;
 
 function hexToRgb(hex) {
@@ -42,7 +42,7 @@ function textColor(accent, colors = COLORS) {
         return 0.2126 * r + 0.7152 * g + 0.0722 * b;
     };
     const fg = luminance(accent);
-    for (const background of [colors.bg, colors.hover]) {
+    for (const background of [colors.bg, colors.hover, colors.raised ?? colors.bg]) {
         const bg = luminance(background);
         if ((Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05) < 4.5)
             return colors.text;
@@ -50,14 +50,27 @@ function textColor(accent, colors = COLORS) {
     return accent;
 }
 
-function severityColor(percent, base) {
-    if (ALERTS && percent >= ALERTS.crit)
-        return COLORS.crit;
-    if (ALERTS && percent >= ALERTS.warn)
-        return COLORS.warn;
-    return base;
+// Test the displayed number, not the fractional sample. Keep the latter for
+// the dial and level geometry, including tiny but non-zero readings.
+function reading(key, percent) {
+    const rule = ALERTS?.alert_rules?.[key] ?? ALERTS;
+    const rounded = Math.round(percent);
+    let level = null;
+    if (rule && rule.enabled !== false && Number.isFinite(percent)) {
+        if (rounded >= rule.crit_at)
+            level = 'crit';
+        else if (rounded >= rule.warn_at)
+            level = 'warn';
+    }
+    return {percent, level, color: COLORS[level ?? key]};
 }
 
+function spokenReading(name, {percent, level}) {
+    if (!Number.isFinite(percent))
+        return name + ' unavailable';
+    const alert = level === 'crit' ? ', critical' : level ? ', warning' : '';
+    return name + ' ' + formatPercent(percent) + ' percent' + alert;
+}
 
 function formatPercent(value) {
     return Number.isFinite(value) ? String(Math.round(value)) : '–';
@@ -124,12 +137,15 @@ function joinParts(...parts) {
 }
 
 function label(text, styleClass, props = {}) {
-    return new St.Label({text, style_class: styleClass, y_align: Clutter.ActorAlign.CENTER, ...props});
+    const actor = new St.Label({text, style_class: styleClass, y_align: Clutter.ActorAlign.CENTER, ...props});
+    actor.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+    return actor;
 }
 
-function ellipsized(text, styleClass, props = {}) {
-    const actor = label(text, styleClass, props);
-    actor.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+function wrapped(styleClass) {
+    const actor = label('', styleClass, {x_expand: true});
+    actor.clutter_text.line_wrap = true;
+    actor.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
     return actor;
 }
 
@@ -141,7 +157,6 @@ function hbox(styleClass, props = {}) {
     return new St.BoxLayout({style_class: styleClass, ...props});
 }
 
-
 function iconButton(iconName, styleClass, accessibleName, onClick) {
     const actor = new St.Button({
         style_class: styleClass,
@@ -149,7 +164,7 @@ function iconButton(iconName, styleClass, accessibleName, onClick) {
         can_focus: true,
         track_hover: true,
         y_align: Clutter.ActorAlign.CENTER,
-        child: new St.Icon({icon_name: iconName, icon_size: 14}),
+        child: new St.Icon({icon_name: iconName, icon_size: 16}),
     });
     actor.connect('clicked', () => {
         onClick();
@@ -160,214 +175,221 @@ function iconButton(iconName, styleClass, accessibleName, onClick) {
 
 // ---------------------------------------------------------------- drawing
 
-function paintRing(area, percent, color, lineWidth) {
-    const cr = area.get_context();
-    const [width, height] = area.get_surface_size();
-    const radius = Math.min(width, height) / 2 - lineWidth / 2 - 0.5;
-    cr.setLineWidth(lineWidth);
-    cr.setLineCap(LINE_CAP_ROUND);
-    const [tr, tg, tb] = hexToRgb(COLORS.track);
-    cr.setSourceRGBA(tr, tg, tb, 0.13);
-    cr.arc(width / 2, height / 2, radius, 0, 2 * Math.PI);
-    cr.stroke();
-    if (percent > 0) {
-        const [r, g, b] = hexToRgb(color);
-        const start = -Math.PI / 2;
-        cr.setSourceRGBA(r, g, b, 1);
-        cr.arc(width / 2, height / 2, radius, start, start + 2 * Math.PI * Math.min(percent, 100) / 100);
-        cr.stroke();
-    }
-    cr.$dispose();
-}
-
-class Ring {
-    constructor(size, lineWidth, {withValue = false} = {}) {
-        this._percent = null;
-        this._color = '#ffffff';
-        this._area = new St.DrawingArea({y_align: Clutter.ActorAlign.CENTER, x_align: Clutter.ActorAlign.CENTER});
-        this._area.set_size(size, size);
-        this._area.connect('repaint', area => paintRing(area, this._percent, this._color, lineWidth));
-        this.actor = this._area;
-        this.value = null;
-        if (withValue) {
-            this.actor = new St.Widget({layout_manager: new Clutter.BinLayout(), y_align: Clutter.ActorAlign.CENTER});
-            this.actor.add_child(this._area);
-            this.value = label('–', 'isl-ring-value', {x_align: Clutter.ActorAlign.CENTER});
-            this.actor.add_child(this.value);
+// Size through St so drawings scale with the panel. Width zero follows the
+// available space in a sheet row, rather than assuming a particular font.
+function drawing(width, height, paint) {
+    const area = new St.DrawingArea({
+        style: (width ? 'width: ' + width + 'px; ' : '') + 'height: ' + height + 'px;',
+        x_expand: !width,
+        x_align: width ? Clutter.ActorAlign.CENTER : Clutter.ActorAlign.FILL,
+        y_align: Clutter.ActorAlign.CENTER,
+    });
+    area.connect('repaint', actor => {
+        const cr = actor.get_context();
+        const [w, h] = actor.get_surface_size();
+        try {
+            if (w > 0 && h > 0)
+                paint(cr, w, h, h / height);
+        } finally {
+            cr.$dispose();
         }
-    }
-
-    set(percent, color, text = null) {
-        this._percent = percent;
-        this._color = color;
-        this._area.queue_repaint();
-        if (this.value && text !== null)
-            this.value.text = text;
-    }
-}
-
-// Right-aligned on a fixed 5-minute domain so the chart fills from the right
-// as history accumulates.
-function paintSeries(area, seriesList, domain) {
-    const cr = area.get_context();
-    const [width, height] = area.get_surface_size();
-    const pad = 2;
-    const [tr, tg, tb] = hexToRgb(COLORS.track);
-    cr.setSourceRGBA(tr, tg, tb, 0.07);
-    cr.setLineWidth(1);
-    cr.moveTo(0, height - 0.5);
-    cr.lineTo(width, height - 0.5);
-    cr.stroke();
-    const step = (width - pad * 2) / Math.max(1, domain - 1);
-    for (const series of seriesList) {
-        const values = series.values;
-        if (values.length < 2)
-            continue;
-        const max = series.max > 0 ? series.max : 1;
-        const x0 = width - pad - (values.length - 1) * step;
-        const points = values.map((value, i) =>
-            [x0 + i * step, height - pad - Math.min(1, value / max) * (height - pad * 2)]);
-        const [r, g, b] = hexToRgb(series.color);
-        if (series.fill) {
-            cr.setSourceRGBA(r, g, b, 0.15);
-            cr.moveTo(points[0][0], height);
-            for (const [x, y] of points)
-                cr.lineTo(x, y);
-            cr.lineTo(points[points.length - 1][0], height);
-            cr.closePath();
-            cr.fill();
-        }
-        cr.setSourceRGBA(r, g, b, series.alpha ?? 1);
-        cr.setLineWidth(series.lineWidth ?? 1.5);
-        cr.setDash(series.dashed ? [3, 2] : [], 0);
-        cr.moveTo(points[0][0], points[0][1]);
-        for (const [x, y] of points.slice(1))
-            cr.lineTo(x, y);
-        cr.stroke();
-        cr.setDash([], 0);
-    }
-    cr.$dispose();
-}
-
-function sparkline(width, height, getSeries, domain) {
-    const area = new St.DrawingArea({style_class: 'isl-spark'});
-    area.set_size(width, height);
-    area.connect('repaint', a => paintSeries(a, getSeries(), domain));
+    });
     return area;
 }
 
-function roundedRect(cr, x, y, width, height, radius) {
-    const r = Math.min(radius, width / 2, height / 2);
-    cr.newSubPath();
-    cr.arc(x + width - r, y + r, r, -Math.PI / 2, 0);
-    cr.arc(x + width - r, y + height - r, r, 0, Math.PI / 2);
-    cr.arc(x + r, y + height - r, r, Math.PI / 2, Math.PI);
-    cr.arc(x + r, y + r, r, Math.PI, 1.5 * Math.PI);
-    cr.closePath();
-}
-
-// A level bar. Any reading above zero fills at least one bar-thickness, so
-// a low value still shows.
-function paintBar(area, percent, color, vertical) {
-    const cr = area.get_context();
-    const [width, height] = area.get_surface_size();
-    const radius = Math.min(width, height) / 2;
-    const [tr, tg, tb] = hexToRgb(COLORS.track);
-    cr.setSourceRGBA(tr, tg, tb, 0.13);
-    roundedRect(cr, 0, 0, width, height, radius);
-    cr.fill();
-    if (percent > 0) {
-        const share = Math.min(percent, 100) / 100;
-        const [r, g, b] = hexToRgb(color);
-        cr.setSourceRGBA(r, g, b, 1);
-        if (vertical) {
-            const fill = Math.max(width, height * share);
-            roundedRect(cr, 0, height - fill, width, fill, radius);
-        } else {
-            roundedRect(cr, 0, 0, Math.max(height, width * share), height, radius);
+function ring(size, thickness) {
+    let sample = {};
+    const actor = drawing(size, size, (cr, width, height, scale) => {
+        const radius = (Math.min(width, height) - thickness * scale - 1) / 2;
+        if (radius <= 0)
+            return;
+        cr.setLineWidth(thickness * scale);
+        cr.setLineCap(LINE_CAP_ROUND);
+        cr.setSourceRGBA(...hexToRgb(COLORS.track), 0.13);
+        cr.arc(width / 2, height / 2, radius, 0, 2 * Math.PI);
+        cr.stroke();
+        if (sample.percent > 0) {
+            const start = -Math.PI / 2;
+            cr.setSourceRGBA(...hexToRgb(sample.color), 1);
+            cr.arc(width / 2, height / 2, radius, start, start + 2 * Math.PI * Math.min(sample.percent, 100) / 100);
+            cr.stroke();
         }
-        cr.fill();
-    }
-    cr.$dispose();
+    });
+    return {actor, set(next) { sample = next; actor.queue_repaint(); }};
 }
 
-class Bar {
-    constructor(width, height, {vertical = false} = {}) {
-        this._percent = null;
-        this._color = '#ffffff';
-        this.actor = new St.DrawingArea({y_align: Clutter.ActorAlign.CENTER, x_align: Clutter.ActorAlign.CENTER});
-        this.actor.set_size(width, height);
-        this.actor.connect('repaint', area => paintBar(area, this._percent, this._color, vertical));
-    }
-
-    set(percent, color) {
-        this._percent = percent;
-        this._color = color;
-        this.actor.queue_repaint();
-    }
+// Sheet traces share a fixed 5-minute domain. The little panel waveform
+// shows the most recent samples only; both end at the current reading.
+function sparkline(width, height, getSeries, domain, fill) {
+    return drawing(width, height, (cr, w, h, scale) => {
+        const pad = 2.5 * scale;
+        const step = (w - pad * 2) / Math.max(1, domain - 1);
+        cr.setLineWidth(scale);
+        cr.setSourceRGBA(...hexToRgb(COLORS.track), 0.09);
+        for (const y of height >= 36 ? [pad, h / 2, h - pad] : [h - pad]) {
+            cr.moveTo(0, y);
+            cr.lineTo(w, y);
+        }
+        cr.stroke();
+        cr.setLineCap(LINE_CAP_ROUND);
+        cr.setLineJoin(1);
+        for (const series of getSeries()) {
+            const values = series.values;
+            if (!values.length)
+                continue;
+            const x0 = w - pad - (values.length - 1) * step;
+            const rgb = hexToRgb(series.color);
+            let y;
+            values.forEach((value, i) => {
+                y = h - pad - Math.min(1, value / series.max) * (h - pad * 2);
+                if (i === 0)
+                    cr.moveTo(x0, y);
+                else
+                    cr.lineTo(x0 + i * step, y);
+            });
+            cr.setSourceRGBA(...rgb, series.dashed ? 0.7 : 1);
+            cr.setLineWidth((height >= 36 ? 1.8 : 1.4) * scale);
+            cr.setDash(series.dashed ? [3 * scale, 3 * scale] : [], 0);
+            cr.strokePreserve();
+            if (fill) {
+                const gradient = new Cairo.LinearGradient(0, 0, 0, h);
+                gradient.addColorStopRGBA(0, ...rgb, series.dashed ? 0.12 : 0.36);
+                gradient.addColorStopRGBA(1, ...rgb, 0.04);
+                cr.setSource(gradient);
+                cr.lineTo(w - pad, h);
+                cr.lineTo(x0, h);
+                cr.closePath();
+                cr.fill();
+            } else {
+                cr.newPath();
+            }
+            cr.setSourceRGBA(...rgb, 1);
+            cr.arc(w - pad, y, (height >= 36 ? 2.4 : 1.7) * scale, 0, Math.PI * 2);
+            cr.fill();
+        }
+    });
 }
 
-// A percent label, tinted once the reading needs attention.
-function setValue(actor, percent, color, suffix = '') {
-    actor.text = formatPercent(percent) + (Number.isFinite(percent) ? suffix : '');
-    actor.set_style(ALERTS && percent >= ALERTS.warn ? 'color: ' + textColor(color) + ';' : null);
+// The unlit LEDs retain a hint of the channel colour even at zero load.
+function bar(width, height, {vertical = false, segments = 0} = {}) {
+    let sample = {};
+    const actor = drawing(width, height, (cr, w, h, scale) => {
+        const share = Math.min(sample.percent, 100) / 100;
+        if (segments) {
+            const gap = Math.min(2 * scale, w / segments / 3);
+            const step = (w + gap) / segments;
+            const lit = share > 0 ? Math.max(1, Math.round(segments * share)) : 0;
+            const rgb = hexToRgb(sample.color ?? COLORS.track);
+            for (let i = 0; i < segments; i++) {
+                cr.setSourceRGBA(...rgb, i < lit ? 1 : 0.21);
+                cr.rectangle(i * step, 0, step - gap, h);
+                cr.fill();
+            }
+            return;
+        }
+        const thickness = Math.min(w, h);
+        const radius = thickness / 2;
+        const stroke = fraction => {
+            if (vertical) {
+                cr.moveTo(w / 2, h - radius);
+                cr.lineTo(w / 2, h - radius - (h - thickness) * fraction);
+            } else {
+                cr.moveTo(radius, h / 2);
+                cr.lineTo(radius + (w - thickness) * fraction, h / 2);
+            }
+            cr.stroke();
+        };
+        cr.setLineWidth(thickness);
+        cr.setLineCap(LINE_CAP_ROUND);
+        cr.setSourceRGBA(...hexToRgb(COLORS.track), 0.13);
+        stroke(1);
+        if (share > 0) {
+            cr.setSourceRGBA(...hexToRgb(sample.color), 1);
+            stroke(share);
+        }
+    });
+    return {actor, set(next) { sample = next; actor.queue_repaint(); }};
+}
+
+// When an alert colour can't carry text, a non-colour cue survives the
+// contrast fallback. This also applies to secondary limits in a plan.
+function alertMark(sample) {
+    if (!sample?.level || textColor(sample.color) === sample.color)
+        return '';
+    return sample.level === 'crit' ? '!!' : '!';
+}
+
+function setText(actor, text, sample, tint = false) {
+    actor.text = alertMark(sample) + text;
+    actor.style = sample?.level || tint ? 'color: ' + textColor(sample.color) + ';' : null;
+}
+
+function valueMeter(value, graphic, suffix = '%', tint = false) {
+    return {set(sample) {
+        graphic?.set(sample);
+        const text = Number.isFinite(sample.percent) ? formatPercent(sample.percent) + suffix : '–';
+        setText(value, text, sample, tint);
+    }};
 }
 
 // ---------------------------------------------------------------- layouts
 
-// Capsule metrics: {actor, set(percent, color)}, built after COLORS is set.
-// `name` and `key` (the COLORS entry) are for layouts that print a name.
-
-function ringMetric() {
-    const ring = new Ring(16, 2.5);
-    const value = label('–', 'isl-metric-value');
-    const actor = hbox('isl-metric');
-    actor.add_child(ring.actor);
-    actor.add_child(value);
-    return {actor, set: (percent, color) => {
-        ring.set(percent, color);
-        setValue(value, percent, color);
-    }};
+function numberMetric(graphic, stacked = false) {
+    const actor = stacked ? vbox('isl-metric isl-metric-stacked', {y_align: Clutter.ActorAlign.CENTER}) : hbox('isl-metric');
+    const value = label('–', 'isl-metric-value', {x_align: Clutter.ActorAlign.CENTER});
+    for (const child of stacked ? [value, graphic.actor] : [graphic.actor, value])
+        actor.add_child(child);
+    return {actor, ...valueMeter(value, graphic, '')};
 }
 
-function underlineMetric() {
-    const bar = new Bar(20, 3);
-    const value = label('–', 'isl-metric-value', {x_align: Clutter.ActorAlign.CENTER});
-    const actor = vbox('isl-metric isl-metric-stacked', {y_align: Clutter.ActorAlign.CENTER});
-    actor.add_child(value);
-    actor.add_child(bar.actor);
-    return {actor, set: (percent, color) => {
-        bar.set(percent, color);
-        setValue(value, percent, color);
-    }};
+function accentStyle(color) {
+    const text = textColor(color);
+    const marker = text === color ? '' : ' border-left: 3px solid ' + color + '; padding-left: 4px;';
+    return 'color: ' + text + ';' + marker;
 }
 
 function textMetric(name, key) {
     const actor = hbox('isl-metric');
-    actor.add_child(label(name, 'isl-metric-name', {style: 'color: ' + textColor(COLORS[key]) + ';'}));
+    actor.add_child(label(name, 'isl-metric-name', {style: accentStyle(COLORS[key])}));
     const value = label('–', 'isl-metric-value');
     actor.add_child(value);
-    return {actor, set: (percent, color) => setValue(value, percent, color)};
+    return {actor, ...valueMeter(value, null, '')};
 }
 
-function pillarMetric() {
-    const bar = new Bar(6, 18, {vertical: true});
-    const actor = hbox('isl-metric', {y_align: Clutter.ActorAlign.CENTER});
-    actor.add_child(bar.actor);
-    return {actor, set: (percent, color) => bar.set(percent, color)};
+function levelMetric(graphic) {
+    const actor = hbox('isl-metric');
+    const mark = label('', 'isl-metric-value', {visible: false});
+    actor.add_child(graphic.actor);
+    actor.add_child(mark);
+    return {actor, set(sample) {
+        graphic.set(sample);
+        mark.text = alertMark(sample);
+        mark.visible = !!mark.text;
+    }};
 }
 
-// The same readings, arranged differently: the capsule's metric and whether
-// the clock leads, and the sheet's builder (an Island method). Ids match
-// hako_core::topbar::LAYOUTS; an unknown id falls back to the first.
+function pulseMetric(_name, _key, history, chart) {
+    if (!history)
+        return numberMetric(bar(19, 4));
+    const samples = 18;
+    let color;
+    const actor = sparkline(34, 16, () => [{values: history.values().slice(-samples), color, max: 100}],
+        samples, chart !== 'line');
+    return numberMetric({actor, set(sample) { color = sample.color; actor.queue_repaint(); }});
+}
+
+// Bar and sheet can be selected independently. Ids match hako_core::topbar::LAYOUTS.
 const LAYOUTS = {
-    island: {metric: ringMetric, clockFirst: false, sheet: '_sheetColumns'},
-    meters: {metric: underlineMetric, clockFirst: false, sheet: '_sheetList'},
-    ticker: {metric: textMetric, clockFirst: true, sheet: '_sheetTable'},
-    pillars: {metric: pillarMetric, clockFirst: false, sheet: '_sheetBoard'},
+    island: {metric: () => numberMetric(ring(16, 2.5)), sheet: '_sheetColumns', area: false},
+    meters: {metric: () => numberMetric(bar(22, 3), true), sheet: '_sheetList', area: true},
+    ticker: {metric: textMetric, sheet: '_sheetTable', area: false},
+    pillars: {metric: () => levelMetric(bar(6, 17, {vertical: true})), sheet: '_sheetBoard', area: true},
+    pulse: {metric: pulseMetric, sheet: '_sheetPulse', area: true},
+    segments: {metric: () => levelMetric(bar(35, 11, {segments: 8})), sheet: '_sheetConsole', area: false},
 };
 
 const SYSTEM_METRICS = [['cpu', 'CPU'], ['memory', 'RAM'], ['gpu', 'GPU']];
+const LEVELS = [...SYSTEM_METRICS, ['disk', 'Disk']];
 
 // ---------------------------------------------------------------- island
 
@@ -381,11 +403,11 @@ export class Island {
         const {SystemSampler, UsageService, readSettings} = this._services;
         this._settings = readSettings();
         COLORS = {...COLOR_DEFAULTS, ...this._settings.colors};
-        ALERTS = this._settings.alerts
-            ? {warn: this._settings.warn_at, crit: this._settings.crit_at}
-            : null;
-        this._layoutId = Object.hasOwn(LAYOUTS, this._settings.layout) ? this._settings.layout : 'island';
+        ALERTS = this._settings.alerts ? this._settings : null;
+        const {layout, sheet} = this._settings;
+        this._layoutId = Object.hasOwn(LAYOUTS, layout) ? layout : 'island';
         this._layout = LAYOUTS[this._layoutId];
+        this._sheetId = Object.hasOwn(LAYOUTS, sheet) ? sheet : this._layoutId;
         this._system = new SystemSampler();
         this._usage = this._settings.ai_plans ? new UsageService() : null;
 
@@ -419,15 +441,18 @@ export class Island {
 
         const left = hbox('isl-part-box');
         this._capsuleSystem = {};
-        for (const [key, name] of SYSTEM_METRICS) {
-            const m = metric(name, key);
+        for (const [key, name] of LEVELS) {
+            if (!this._settings[key] || (key === 'gpu' && !this._system.gpuAvailable))
+                continue;
+            const m = metric(name, key, this._system.history[key], this._settings.chart);
             left.add_child(m.actor);
             this._capsuleSystem[key] = m;
         }
-        this._capsuleSystem.cpu.actor.visible = this._settings.cpu;
-        this._capsuleSystem.memory.actor.visible = this._settings.memory;
-        this._capsuleSystem.gpu.actor.visible = this._settings.gpu && this._system.gpuAvailable;
-        this._hasSystem = Object.values(this._capsuleSystem).some(m => m.actor.visible);
+        if (this._settings.network) {
+            this._capsuleNetwork = label('', 'isl-metric-value', {style: accentStyle(COLORS.network)});
+            left.add_child(this._capsuleNetwork);
+        }
+        this._hasSystem = Object.keys(this._capsuleSystem).length > 0 || !!this._settings.network;
         if (!this._hasSystem)
             left.add_child(label('hako', 'isl-metric-value'));
         this._left = new St.Button({
@@ -466,10 +491,12 @@ export class Island {
             centerBox.remove_child(this._dateContainer);
             clock = this._dateContainer;
         }
-        const order = this._layout.clockFirst
-            ? [clock, this._left, this._right]
-            : [this._left, clock, this._right];
-        for (const actor of order.filter(Boolean))
+        const position = this._settings.clock === 'auto'
+            ? (this._layoutId === 'ticker' ? 'left' : 'center') : this._settings.clock;
+        const order = [this._left, this._right];
+        if (clock)
+            order.splice(position === 'left' ? 0 : position === 'right' ? 2 : 1, 0, clock);
+        for (const actor of order)
             this._capsule.add_child(actor);
         centerBox.insert_child_at_index(this._capsule, index);
     }
@@ -489,37 +516,29 @@ export class Island {
     }
 
     // ---- sheet
-    //
-    // Each layout's builder returns the sheet's content and fills the same
-    // handles, so rendering does not depend on the layout:
-    //   _sheetMeters: cpu / memory / gpu / disk, {set(percent, color)}
-    //   _memoryDetail, _gpuDetail, _networkDetail, _diskDetail: labels
-    //   _gpuParts: actors hidden without a GPU; _sparks: charts to repaint
-    //   _plans[id]: {row, meter, state, lines}; _usageNote
+    // Each builder supplies the same meter, detail and plan handles. Only
+    // build GPU rows when there is a device; the rest can use all the space.
 
     _buildSheet() {
         this._sheet = new PopupMenu.PopupMenu(this._capsule, 0.5, St.Side.TOP);
         this._sheet.actor.add_style_class_name('panel-menu');
         this._sheet.actor.add_style_class_name('isl-sheet');
-        this._sheet.actor.add_style_class_name('isl-layout-' + this._layoutId);
+        this._sheet.actor.add_style_class_name('isl-layout-' + this._sheetId);
         Main.uiGroup.add_child(this._sheet.actor);
         this._sheet.actor.hide();
         Main.panel.menuManager.addMenu(this._sheet);
 
         this._sheetMeters = {};
-        this._gpuParts = [];
         this._sparks = [];
         this._plans = {};
-        this._memoryDetail = ellipsized('', 'isl-detail');
-        this._gpuDetail = ellipsized('', 'isl-detail');
+        this._details = {memory: wrapped('isl-detail'), gpu: wrapped('isl-detail'), disk: wrapped('isl-detail')};
         this._networkDetail = label('', 'isl-row-value');
-        this._diskDetail = ellipsized('', 'isl-detail');
-
+        this._levels = LEVELS.filter(([key]) => key !== 'gpu' || this._system.gpuAvailable);
+        const layout = LAYOUTS[this._sheetId];
+        this._fill = this._settings.chart === 'auto' ? layout.area : this._settings.chart === 'area';
         const item = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
         item.add_style_class_name('isl-sheet-item');
-        item.add_child(this[this._layout.sheet]());
-        for (const actor of this._gpuParts)
-            actor.visible = this._system.gpuAvailable;
+        item.add_child(this[layout.sheet]());
         this._sheet.addMenuItem(item);
 
         this._sheet.connect('open-state-changed', (_menu, open) => {
@@ -532,326 +551,278 @@ export class Island {
         });
     }
 
-    _columnTitle(text, ...extras) {
+    _columnTitle(text, extra) {
         const row = hbox('isl-col-head');
         row.add_child(label(text, 'isl-col-title', {x_expand: true}));
-        for (const extra of extras)
-            row.add_child(extra);
+        row.add_child(extra);
         return row;
     }
 
-    _usageTitle() {
-        return this._columnTitle('AI plans', iconButton('view-refresh-symbolic', 'isl-icon-btn',
-            'Refresh usage now', () => this._usage.refresh(true)));
+    _systemColumn(width) {
+        const column = vbox('isl-col', {style: 'width: ' + width + 'px;'});
+        column.add_child(this._columnTitle('System', label('Last 5 min', 'isl-chip')));
+        return column;
     }
 
-    _usageNoteLabel(width) {
-        this._usageNote = new St.Label({style_class: 'isl-note'});
-        this._usageNote.clutter_text.line_wrap = true;
-        this._usageNote.set_width(width);
-        return this._usageNote;
+    _name(key, name) {
+        const row = hbox('isl-key', {y_align: Clutter.ActorAlign.CENTER});
+        const dot = new St.Widget({style_class: 'isl-dot', y_align: Clutter.ActorAlign.CENTER});
+        if (key !== 'disk')
+            dot.style = 'background-color: ' + COLORS[key] + ';';
+        row.add_child(dot);
+        row.add_child(label(name, 'isl-name'));
+        return row;
     }
 
-    _row(name, valueActor) {
+    _row(key, name, value, detail = null) {
         const row = hbox('isl-row');
-        row.add_child(label(name, 'isl-row-name', {x_expand: true}));
-        if (valueActor)
-            row.add_child(valueActor);
+        const title = this._name(key, name);
+        title.x_expand = !detail || (!this._settings.details && key !== 'network');
+        row.add_child(title);
+        if (detail)
+            row.add_child(detail);
+        row.add_child(value);
         return row;
     }
 
-    _spark(width, height, getSeries) {
-        const area = sparkline(width, height, getSeries, this._services.HISTORY_SAMPLES);
+    _spark(height, key = null, width = 0) {
+        const history = this._system.history;
+        const series = () => {
+            if (key === 'network') {
+                const down = history.down.values();
+                const up = history.up.values();
+                const max = Math.max(1, ...down, ...up);
+                return [{values: down, color: COLORS.network, max},
+                    {values: up, color: COLORS.network, max, dashed: true}];
+            }
+            const keys = key ? [key] : SYSTEM_METRICS.map(([id]) => id).filter(id => this._sheetMeters[id]);
+            return keys.map(id => ({values: history[id].values(), color: COLORS[id], max: 100}));
+        };
+        const area = sparkline(width, height, series, this._services.HISTORY_SAMPLES, this._fill);
         this._sparks.push(area);
         return area;
     }
 
-    _loadSeries() {
-        const history = this._system.history;
-        return () => [
-            {values: history.cpu.values(), color: COLORS.cpu, max: 100},
-            {values: history.memory.values(), color: COLORS.memory, max: 100, alpha: 0.8},
-            {values: this._system.gpuAvailable ? history.gpu.values() : [], color: COLORS.gpu, max: 100, alpha: 0.8},
-        ];
+    _network(column, inline = false) {
+        const row = this._row('network', 'Network', this._networkDetail, inline ? this._spark(24, 'network') : null);
+        column.add_child(row);
+        if (!inline)
+            column.add_child(this._spark(38, 'network'));
     }
 
-    _traceSeries(key) {
-        const history = this._system.history;
-        return () => [{values: history[key].values(), color: COLORS[key], max: 100, fill: true}];
+    _meterRow(column, key, name) {
+        const row = vbox('isl-meter');
+        const value = label('–', 'isl-meter-value');
+        row.add_child(this._row(key, name, value, this._details[key]));
+        const graphic = bar(0, 6);
+        row.add_child(graphic.actor);
+        this._sheetMeters[key] = valueMeter(value, graphic);
+        column.add_child(row);
     }
 
-    _networkSeries() {
-        const history = this._system.history;
-        return () => {
-            const down = history.down.values();
-            const up = history.up.values();
-            const max = Math.max(1, ...down, ...up);
-            return [
-                {values: down, color: COLORS.network, max, fill: true},
-                {values: up, color: COLORS.network, max, alpha: 0.6, dashed: true, lineWidth: 1.2},
-            ];
-        };
+    _dial(size) {
+        const actor = new St.Widget({layout_manager: new Clutter.BinLayout(), y_align: Clutter.ActorAlign.CENTER});
+        const graphic = ring(size, 5);
+        actor.add_child(graphic.actor);
+        const value = label('–', 'isl-ring-value', {x_align: Clutter.ActorAlign.CENTER});
+        actor.add_child(value);
+        return {actor, ...valueMeter(value, graphic)};
     }
 
-    // Name, Stale chip and up to four detail lines of one plan.
-    _planLines(text, count, width, wrap) {
-        return Array.from({length: count}, () => {
-            const line = new St.Label({style_class: 'isl-plan-line', visible: false});
-            if (wrap)
-                line.clutter_text.line_wrap = true;
-            else
-                line.clutter_text.ellipsize = Pango.EllipsizeMode.END;
-            line.set_width(width);
-            text.add_child(line);
-            return line;
-        });
-    }
-
-    _planHead(provider, ...extras) {
-        const head = hbox('isl-plan-head');
-        head.add_child(label(provider.label, 'isl-plan-name', {x_expand: extras.length > 0}));
-        const state = label('', 'isl-chip', {visible: false});
-        head.add_child(state);
-        for (const extra of extras)
-            head.add_child(extra);
-        return {head, state};
-    }
-
-    // Island: two columns, big rings, a combined load chart.
+    // Island: dial bank, shared load trace and a second bank for plan dials.
     _sheetColumns() {
-        const grid = hbox('isl-sheet-grid', {x_expand: true});
-        const column = vbox('isl-col isl-col-system');
-        column.add_child(this._columnTitle('System'));
+        const column = this._systemColumn(306);
+        const bank = vbox('isl-bank');
         const rings = hbox('isl-big-rings');
-        for (const [key, name] of SYSTEM_METRICS) {
-            const ring = new Ring(52, 4, {withValue: true});
-            const box = vbox('isl-big-ring');
-            box.add_child(ring.actor);
-            box.add_child(label(name, 'isl-caption', {x_align: Clutter.ActorAlign.CENTER}));
+        for (const [key, name] of this._levels) {
+            if (key === 'disk')
+                continue;
+            const box = vbox('isl-big-ring', {x_expand: true, x_align: Clutter.ActorAlign.CENTER});
+            const dial = this._dial(70);
+            box.add_child(dial.actor);
+            const caption = this._name(key, name);
+            caption.x_align = Clutter.ActorAlign.CENTER;
+            box.add_child(caption);
             rings.add_child(box);
-            this._sheetMeters[key] = {set: (percent, color) => ring.set(percent, color, formatPercent(percent))};
-            if (key === 'gpu')
-                this._gpuParts.push(box);
+            this._sheetMeters[key] = dial;
         }
-        column.add_child(rings);
-
-        const memory = hbox('isl-line');
-        memory.add_child(label('RAM', 'isl-detail'));
-        memory.add_child(this._memoryDetail);
-        column.add_child(memory);
-        column.add_child(this._gpuDetail);
-        this._gpuParts.push(this._gpuDetail);
-
-        column.add_child(this._row('Last 5 minutes', null));
-        column.add_child(this._spark(220, 40, this._loadSeries()));
-        column.add_child(this._row('Network', this._networkDetail));
-        column.add_child(this._spark(220, 32, this._networkSeries()));
-        this._diskDetail.add_style_class_name('isl-mono');
-        column.add_child(this._row('Disk', this._diskDetail));
-        const disk = new Bar(220, 4);
-        column.add_child(disk.actor);
-        this._sheetMeters.disk = disk;
-        grid.add_child(column);
-
-        if (this._usage) {
-            const usage = vbox('isl-col isl-col-usage');
-            usage.add_child(this._usageTitle());
-            for (const provider of this._services.AI_PROVIDERS) {
-                const row = hbox('isl-plan', {visible: false});
-                const ring = new Ring(46, 4, {withValue: true});
-                row.add_child(ring.actor);
-                const text = vbox('isl-plan-text', {x_expand: true, y_align: Clutter.ActorAlign.CENTER});
-                const {head, state} = this._planHead(provider);
-                text.add_child(head);
-                const lines = this._planLines(text, 4, 170, true);
-                row.add_child(text);
-                usage.add_child(row);
-                const meter = {set: (percent, color) =>
-                    ring.set(percent, color, Number.isFinite(percent) ? formatPercent(percent) + '%' : '–')};
-                this._plans[provider.id] = {row, meter, state, lines};
-            }
-            usage.add_child(this._usageNoteLabel(230));
-            grid.add_child(usage);
-        }
-        return grid;
+        bank.add_child(rings);
+        bank.add_child(this._spark(58));
+        column.add_child(bank);
+        column.add_child(this._details.memory);
+        if (this._system.gpuAvailable)
+            column.add_child(this._details.gpu);
+        this._network(column);
+        this._meterRow(column, 'disk', 'Disk');
+        return this._withUsage(column, true);
     }
 
-    // Meters: one column of labelled level bars, top to bottom.
+    // Meters: one load chart above a continuous stack of slim levels.
     _sheetList() {
-        const width = 300;
-        const column = vbox('isl-col isl-col-list');
-        column.add_child(this._columnTitle('System'));
-        const meterRow = (name, detail) => {
-            const box = vbox('isl-meter');
-            const head = hbox('isl-meter-head');
-            head.add_child(label(name, 'isl-meter-name'));
-            const filler = detail ?? new St.Widget();
-            filler.x_expand = true;
-            head.add_child(filler);
+        const column = this._systemColumn(366);
+        const plot = vbox('isl-bank');
+        plot.add_child(this._spark(56));
+        column.add_child(plot);
+        for (const [key, name] of this._levels)
+            this._meterRow(column, key, name);
+        this._network(column, true);
+        return this._withUsage(column);
+    }
+
+    // Ticker: aligned name, trace, detail and current-value columns.
+    _ledgerRow(key, name, graphic, detail, value) {
+        const row = hbox('isl-trow');
+        const title = this._name(key, name);
+        title.add_style_class_name('isl-tname');
+        row.add_child(title);
+        row.add_child(graphic);
+        if (detail)
+            row.add_child(detail);
+        value.x_expand = true;
+        value.x_align = Clutter.ActorAlign.END;
+        row.add_child(value);
+        return row;
+    }
+
+    _sheetTable() {
+        const table = this._systemColumn(530);
+        for (const [key, name] of this._levels) {
+            const disk = key === 'disk' ? bar(126, 5) : null;
             const value = label('–', 'isl-meter-value');
-            head.add_child(value);
-            box.add_child(head);
-            const bar = new Bar(width, 5);
-            box.add_child(bar.actor);
-            column.add_child(box);
-            return {box, set: (percent, color) => {
-                bar.set(percent, color);
-                setValue(value, percent, color, '%');
-            }};
-        };
-        this._sheetMeters.cpu = meterRow('CPU', null);
-        this._sheetMeters.memory = meterRow('RAM', this._memoryDetail);
-        this._sheetMeters.gpu = meterRow('GPU', this._gpuDetail);
-        this._gpuParts.push(this._sheetMeters.gpu.box);
-        this._sheetMeters.disk = meterRow('Disk', this._diskDetail);
-
-        column.add_child(this._row('Last 5 minutes', null));
-        column.add_child(this._spark(width, 44, this._loadSeries()));
-        column.add_child(this._row('Network', this._networkDetail));
-        column.add_child(this._spark(width, 30, this._networkSeries()));
-
-        if (this._usage) {
-            const usage = vbox('isl-col isl-list-usage');
-            usage.add_child(this._usageTitle());
-            for (const provider of this._services.AI_PROVIDERS) {
-                const row = vbox('isl-meter', {visible: false});
-                const value = label('–', 'isl-meter-value');
-                const {head, state} = this._planHead(provider, value);
-                row.add_child(head);
-                const bar = new Bar(width, 5);
-                row.add_child(bar.actor);
-                const lines = this._planLines(row, 4, width, true);
-                usage.add_child(row);
-                const meter = {set: (percent, color) => {
-                    bar.set(percent, color);
-                    setValue(value, percent, color, '%');
-                }};
-                this._plans[provider.id] = {row, meter, state, lines};
-            }
-            usage.add_child(this._usageNoteLabel(width));
-            column.add_child(usage);
+            table.add_child(this._ledgerRow(key, name, disk?.actor ?? this._spark(24, key, 126), this._details[key], value));
+            this._sheetMeters[key] = valueMeter(value, disk);
         }
+        table.add_child(this._ledgerRow('network', 'Network', this._spark(24, 'network', 126), null, this._networkDetail));
+        return this._withUsage(table);
+    }
+
+    // Pillars: large figures, individual traces and matching plan tiles.
+    _sheetBoard() {
+        const board = this._systemColumn(this._levels.length * 142 - 8);
+        const system = hbox('isl-board-row');
+        for (const [key, name] of this._levels) {
+            const box = vbox('isl-cell', {style: 'width: 112px;', x_expand: true});
+            box.add_child(this._name(key, name));
+            const value = label('–', 'isl-big');
+            box.add_child(value);
+            const disk = key === 'disk' ? bar(0, 7) : null;
+            box.add_child(disk?.actor ?? this._spark(30, key));
+            if (this._details[key])
+                box.add_child(this._details[key]);
+            this._sheetMeters[key] = valueMeter(value, disk, '%', true);
+            system.add_child(box);
+        }
+        board.add_child(system);
+        this._network(board, true);
+        return this._withUsage(board);
+    }
+
+    // Pulse: wide oscilloscope strips with their own live readouts.
+    _sheetPulse() {
+        const column = this._systemColumn(356);
+        for (const [key, name] of this._levels) {
+            if (key === 'disk')
+                continue;
+            const card = vbox('isl-wave');
+            const value = label('–', 'isl-wave-value');
+            card.add_child(this._row(key, name, value, this._details[key]));
+            card.add_child(this._spark(50, key));
+            this._sheetMeters[key] = valueMeter(value, null, '%', true);
+            column.add_child(card);
+        }
+        this._network(column);
+        this._meterRow(column, 'disk', 'Disk');
+        return this._withUsage(column, true);
+    }
+
+    // Segments: each channel has an LED strip and a separate history scope.
+    _sheetConsole() {
+        const column = this._systemColumn(442);
+        for (const [key, name] of this._levels) {
+            const channel = vbox('isl-channel');
+            const value = label('–', 'isl-meter-value');
+            channel.add_child(this._row(key, name, value, this._details[key]));
+            const strip = hbox('isl-strip');
+            const leds = bar(0, 11, {segments: key === 'disk' ? 48 : 32});
+            strip.add_child(leds.actor);
+            if (key !== 'disk')
+                strip.add_child(this._spark(20, key, 128));
+            channel.add_child(strip);
+            this._sheetMeters[key] = valueMeter(value, leds);
+            column.add_child(channel);
+        }
+        this._network(column, true);
+        return this._withUsage(column);
+    }
+
+    // Keep plan details in one place across all six arrangements. A side
+    // column collapses below the system when there are no plans to show.
+    _withUsage(column, side = false) {
+        if (!this._usage)
+            return column;
+        const usage = vbox('isl-usage');
+        usage.add_child(this._columnTitle('AI plans', iconButton('view-refresh-symbolic', 'isl-icon-btn',
+            'Refresh usage now', () => this._usage.refresh(true))));
+        const tiles = this._sheetId === 'pillars';
+        const plans = tiles ? hbox('isl-board-row') : vbox('isl-plans');
+        for (const provider of this._services.AI_PROVIDERS)
+            plans.add_child(this._planRow(provider));
+        usage.add_child(plans);
+        this._usageNote = wrapped('isl-note');
+        usage.add_child(this._usageNote);
+        if (side) {
+            this._dashboard = hbox('isl-dashboard');
+            this._dashboard.add_child(column);
+            this._dashboard.add_child(usage);
+            this._sideUsage = usage;
+            this._columnStyle = column.style;
+            return this._dashboard;
+        }
+        column.add_child(usage);
         return column;
     }
 
-    // Ticker: a dense table, one line per reading with its own 5-minute trace.
-    _sheetTable() {
-        const table = vbox('isl-table');
-        const tableRow = (name, key, graphic, detail) => {
-            const row = hbox('isl-trow');
-            row.add_child(label(name, 'isl-tname', {style: 'color: ' + textColor(COLORS[key]) + ';'}));
-            const value = label('', 'isl-tvalue');
-            row.add_child(value);
-            row.add_child(graphic);
-            const cell = vbox('isl-tdetail', {x_expand: true, y_align: Clutter.ActorAlign.CENTER});
-            if (detail)
-                cell.add_child(detail);
-            row.add_child(cell);
-            table.add_child(row);
-            return {row, value, cell};
-        };
-        for (const [key, name] of SYSTEM_METRICS) {
-            const detail = {memory: this._memoryDetail, gpu: this._gpuDetail}[key] ?? null;
-            const {row, value} = tableRow(name, key, this._spark(120, 20, this._traceSeries(key)), detail);
-            this._sheetMeters[key] = {set: (percent, color) => setValue(value, percent, color, '%')};
-            if (key === 'gpu')
-                this._gpuParts.push(row);
-        }
-        tableRow('Net', 'network', this._spark(120, 20, this._networkSeries()), this._networkDetail);
-        const disk = new Bar(120, 4);
-        const diskRow = tableRow('Disk', 'disk', disk.actor, this._diskDetail);
-        this._sheetMeters.disk = {set: (percent, color) => {
-            disk.set(percent, color);
-            setValue(diskRow.value, percent, color, '%');
-        }};
-
-        if (this._usage) {
-            const head = this._usageTitle();
-            head.add_style_class_name('isl-table-head');
-            table.add_child(head);
-            for (const provider of this._services.AI_PROVIDERS) {
-                const bar = new Bar(120, 4);
-                const {row, value, cell} = tableRow(provider.label, provider.id, bar.actor, null);
-                row.visible = false;
-                const state = label('', 'isl-chip', {visible: false});
-                row.add_child(state);
-                const lines = this._planLines(cell, 3, 200, false);
-                const meter = {set: (percent, color) => {
-                    bar.set(percent, color);
-                    setValue(value, percent, color, '%');
-                }};
-                this._plans[provider.id] = {row, meter, state, lines};
-            }
-            table.add_child(this._usageNoteLabel(450));
-        }
-        return table;
-    }
-
-    // Pillars: a board of large numbers, one cell per reading.
-    _sheetBoard() {
-        const board = vbox('isl-board');
-        const cell = (name, key, width) => {
-            const box = vbox('isl-cell');
-            box.set_width(width);
-            const head = hbox('isl-cell-head');
-            head.add_child(label(name, 'isl-cell-name', {x_expand: true}));
-            box.add_child(head);
-            const value = label('–', 'isl-big', {x_align: Clutter.ActorAlign.START});
-            box.add_child(value);
-            const set = (percent, color) => {
-                value.text = Number.isFinite(percent) ? formatPercent(percent) + '%' : '–';
-                value.set_style('color: ' + textColor(Number.isFinite(percent) ? color : COLORS[key]) + ';');
-            };
-            return {box, head, set};
-        };
-
-        board.add_child(this._columnTitle('System'));
-        const system = hbox('isl-board-row');
-        for (const [key, name] of [...SYSTEM_METRICS, ['disk', 'Disk']]) {
-            const c = cell(name, key, 96);
-            if (key === 'disk') {
-                const bar = new Bar(96, 4);
-                c.box.add_child(bar.actor);
-                c.box.add_child(this._diskDetail);
-                this._sheetMeters.disk = {set: (percent, color) => {
-                    c.set(percent, color);
-                    bar.set(percent, color);
-                }};
+    _planRow({id, label: name}) {
+        const state = label('', 'isl-chip', {visible: false, x_align: Clutter.ActorAlign.START});
+        const value = label('–', 'isl-meter-value');
+        const linesBox = vbox('isl-plan-text', {x_expand: true, y_align: Clutter.ActorAlign.CENTER});
+        let row, meter;
+        if (this._sheetId === 'ticker') {
+            const graphic = bar(126, 5);
+            row = this._ledgerRow(id, name, graphic.actor, linesBox, value);
+            linesBox.add_child(state);
+            meter = valueMeter(value, graphic);
+        } else {
+            const head = this._row(id, name, state);
+            if (this._sheetId === 'island') {
+                row = hbox('isl-plan');
+                meter = this._dial(60);
+                row.add_child(meter.actor);
+                linesBox.add_child(head);
             } else {
-                c.box.add_child(this._spark(96, 22, this._traceSeries(key)));
-                this._sheetMeters[key] = c;
+                const tile = this._sheetId === 'pillars';
+                const segmented = this._sheetId === 'segments';
+                row = vbox(tile ? 'isl-cell' : 'isl-meter', {x_expand: true});
+                row.add_child(head);
+                if (tile) {
+                    value.add_style_class_name('isl-big');
+                    row.add_child(value);
+                } else {
+                    head.add_child(value);
+                }
+                const graphic = segmented ? bar(0, 9, {segments: 48}) : bar(0, 5);
+                row.add_child(graphic.actor);
+                meter = valueMeter(value, graphic, '%', tile);
             }
-            const detail = {memory: this._memoryDetail, gpu: this._gpuDetail}[key];
-            if (detail) {
-                // Narrow cells: let the GPU name wrap instead of cutting it.
-                detail.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
-                detail.clutter_text.line_wrap = true;
-                c.box.add_child(detail);
-            }
-            if (key === 'gpu')
-                this._gpuParts.push(c.box);
-            system.add_child(c.box);
+            row.add_child(linesBox);
         }
-        board.add_child(system);
-        board.add_child(this._row('Network', this._networkDetail));
-        board.add_child(this._spark(432, 30, this._networkSeries()));
-
-        if (this._usage) {
-            board.add_child(this._usageTitle());
-            const plans = hbox('isl-board-row');
-            for (const provider of this._services.AI_PROVIDERS) {
-                const c = cell(provider.label, provider.id, 132);
-                c.box.visible = false;
-                const state = label('', 'isl-chip', {visible: false});
-                c.head.add_child(state);
-                const lines = this._planLines(c.box, 3, 132, true);
-                plans.add_child(c.box);
-                this._plans[provider.id] = {row: c.box, meter: c, state, lines};
-            }
-            board.add_child(plans);
-            board.add_child(this._usageNoteLabel(432));
-        }
-        return board;
+        const lines = Array.from({length: 4}, () => {
+            const line = wrapped('isl-plan-line');
+            linesBox.add_child(line);
+            return line;
+        });
+        this._plans[id] = {row, meter, state, lines};
+        return row;
     }
 
     // ---- rendering
@@ -860,43 +831,47 @@ export class Island {
         if (!this._capsule)
             return;
         const {cpu, memory, gpu, network, disk} = this._system.state;
-        const values = {cpu, memory: memory?.percent ?? null, gpu: gpu?.percent ?? null};
+        const values = {cpu, memory: memory?.percent, gpu: gpu?.percent, disk: disk?.percent};
         const open = this._sheet?.isOpen;
-        for (const [key] of SYSTEM_METRICS) {
-            const percent = values[key];
-            const color = severityColor(percent, COLORS[key]);
-            this._capsuleSystem[key].set(percent, color);
+        const spoken = ['System status'];
+        for (const [key, name] of this._levels) {
+            const sample = reading(key, values[key]);
+            if (this._capsuleSystem[key]) {
+                this._capsuleSystem[key].set(sample);
+                spoken.push(spokenReading(name, sample));
+            }
             if (open)
-                this._sheetMeters[key].set(percent, color);
+                this._sheetMeters[key].set(sample);
         }
-        this._left.accessible_name = 'System status, CPU ' + formatPercent(cpu) +
-            ' percent, RAM ' + formatPercent(values.memory) + ' percent' +
-            (this._system.gpuAvailable ? ', GPU ' + formatPercent(values.gpu) + ' percent' : '');
+        const down = formatRate(network?.down);
+        const up = formatRate(network?.up);
+        if (this._capsuleNetwork) {
+            this._capsuleNetwork.text = '↓' + down + ' ↑' + up;
+            spoken.push(network ? 'Network, down ' + down + ', up ' + up + ' per second' : 'Network unavailable');
+        }
+        this._left.accessible_name = spoken.join(', ');
         if (!open)
             return;
 
-        if (memory)
-            this._memoryDetail.text = formatGiB(memory.usedBytes) + ' of ' + formatGiB(memory.totalBytes) + ' GiB';
-        if (gpu) {
-            const vram = gpu.memoryUsedBytes !== null && gpu.memoryTotalBytes !== null
-                ? formatGiB(gpu.memoryUsedBytes) + ' of ' + formatGiB(gpu.memoryTotalBytes) + ' GiB'
-                : null;
-            this._gpuDetail.text = joinParts(gpu.name, vram);
-        } else if (this._system.gpuAvailable) {
-            this._gpuDetail.text = 'GPU reading unavailable';
-        }
-        this._networkDetail.text = network ? '↓' + formatRate(network.down) + '  ↑' + formatRate(network.up) + ' /s' : '–';
-        if (disk) {
-            this._diskDetail.text = formatStorage(disk.usedBytes) + ' of ' + formatStorage(disk.totalBytes);
-            this._sheetMeters.disk.set(disk.percent, severityColor(disk.percent, COLORS.disk));
-        }
+        const detail = (key, text, unavailable) => {
+            this._details[key].visible = !text || this._settings.details;
+            this._details[key].text = text || unavailable;
+        };
+        const ram = memory ? formatGiB(memory.usedBytes) + ' of ' + formatGiB(memory.totalBytes) + ' GiB' : null;
+        detail('memory', ram && this._sheetId === 'island' ? 'RAM · ' + ram : ram, 'RAM reading unavailable');
+        const vram = Number.isFinite(gpu?.memoryUsedBytes) && Number.isFinite(gpu?.memoryTotalBytes)
+            ? formatGiB(gpu.memoryUsedBytes) + ' of ' + formatGiB(gpu.memoryTotalBytes) + ' GiB' : null;
+        detail('gpu', joinParts(gpu?.name, vram), 'GPU reading unavailable');
+        detail('disk', disk ? formatStorage(disk.usedBytes) + ' of ' + formatStorage(disk.totalBytes) : null,
+            'Disk reading unavailable');
+        this._networkDetail.text = network ? '↓' + down + '  ↑' + up + ' /s' : '–';
         for (const spark of this._sparks)
             spark.queue_repaint();
     }
 
     _planDetails(id, payload) {
-        const windowLine = (name, percent, resetText) =>
-            Number.isFinite(percent) ? joinParts(name + ' ' + formatPercent(percent) + '%', resetText) : null;
+        const windowLine = (name, percent, resetText) => Number.isFinite(percent)
+            ? {text: joinParts(name + ' ' + formatPercent(percent) + '%', resetText), sample: reading(id, percent)} : null;
         switch (id) {
         case 'claude':
             return [
@@ -946,31 +921,39 @@ export class Island {
                 continue;
             }
 
-            const percent = ok ? Number(payload[provider.percentKey]) : null;
-            const color = severityColor(percent, COLORS[provider.id]);
-            capsule.set(percent, color);
-            plan.meter.set(percent, color);
+            const sample = reading(provider.id, ok ? payload[provider.percentKey] : null);
+            capsule.set(sample);
+            plan.meter.set(sample);
             capsule.actor.visible = ok && this._settings[provider.id];
-            if (this._layoutId === 'pillars')
-                capsule.actor.opacity = state.stale ? 160 : 255;
+            if (this._layoutId === 'pillars' || this._layoutId === 'segments')
+                capsule.actor.opacity = state.stale && !sample.level ? 160 : 255;
             else
                 capsule.actor.set_style(state.stale ? 'font-style: italic;' : null);
             if (capsule.actor.visible)
-                spoken.push(provider.label + ' ' + formatPercent(percent) + ' percent' + (state.stale ? ', stale' : ''));
+                spoken.push(spokenReading(provider.label, sample) + (state.stale ? ', stale' : ''));
 
-            const lines = ok || payload.reason === 'usage_unknown'
-                ? this._planDetails(provider.id, payload)
-                : ['Unavailable (' + (payload.reason ?? 'unknown') + ')'];
+            let lines = this._settings.details ? this._planDetails(provider.id, payload) : [];
+            if (!ok && payload.reason !== 'usage_unknown')
+                lines = ['Unavailable (' + (payload.reason ?? 'unknown') + ')'];
+            else if (!ok && !this._settings.details)
+                lines = ['Usage unknown'];
             const shown = lines.filter(Boolean);
             plan.lines.forEach((line, index) => {
-                line.text = shown[index] ?? '';
-                line.visible = index < shown.length;
+                const part = shown[index];
+                setText(line, part?.text ?? part ?? '', part?.sample);
+                line.visible = !!part;
                 line.style_class = ok ? 'isl-plan-line' : 'isl-plan-line isl-plan-line-warn';
             });
             plan.state.text = state.stale ? 'Stale' : '';
             plan.state.visible = state.stale;
         }
 
+        if (this._dashboard) {
+            const side = Object.values(this._plans).some(plan => plan.row.visible);
+            this._dashboard.orientation = side ? Clutter.Orientation.HORIZONTAL : Clutter.Orientation.VERTICAL;
+            this._sideUsage.style_class = side ? 'isl-usage isl-side-usage' : 'isl-usage';
+            this._sideUsage.style = side ? null : this._columnStyle;
+        }
         const notes = [];
         if (inactive.length > 0)
             notes.push(inactive.join(', ') + ': no active plan or login. Checked again on login, daily or with Refresh.');

@@ -3958,6 +3958,93 @@ fn topbar_tabs_appear_once_on_and_edit_readings_and_alerts() {
     assert!(!s.cpu && s.ai_plans, "earlier edits are kept");
 }
 
+#[test]
+fn topbar_keeps_custom_colors_and_independent_dropdown() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = topbar_app(Default::default());
+    app.settings.as_mut().unwrap().topbar.enabled = true;
+    let mut h = drive(app);
+    click(&mut h, "Lagoon");
+    assert_eq!(sent_topbar(&mut h).theme, "lagoon");
+    click(&mut h, "Custom");
+    let s = sent_topbar(&mut h);
+    assert_eq!(s.theme, "custom");
+    assert_eq!(s.custom_base, "lagoon");
+    click(&mut h, "Background color");
+    click(&mut h, "#7aa2f7");
+    assert_eq!(sent_topbar(&mut h).custom_colors["bg"], "#7aa2f7");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    click(&mut h, "All themes");
+    click(&mut h, "Paper");
+    assert_eq!(sent_topbar(&mut h).custom_colors["bg"], "#7aa2f7");
+    click(&mut h, "Match bar");
+    h.query_all_by_label("Segments").last().unwrap().click();
+    h.run_steps(4);
+    assert_eq!(sent_topbar(&mut h).sheet, "segments");
+    click(&mut h, "Pulse");
+    let s = sent_topbar(&mut h);
+    assert_eq!(s.sheet, "segments");
+    assert_eq!(s.layout, "pulse");
+}
+
+#[test]
+fn topbar_hex_entry_commits_valid_colors_and_flags_low_contrast() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = topbar_app(Default::default());
+    let s = &mut app.settings.as_mut().unwrap().topbar;
+    s.enabled = true;
+    s.theme = "custom".into();
+    let mut h = drive(app);
+    click(&mut h, "Text color");
+    for value in ["#123", "#11131A"] {
+        h.get_by_role(egui::accesskit::Role::TextInput).click();
+        h.run_steps(2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run_steps(2);
+        h.input_mut().events.push(egui::Event::Text(value.into()));
+        h.run_steps(2);
+        assert!(sent(&mut h).is_empty());
+        h.key_press(egui::Key::Enter);
+        h.run_steps(4);
+        if value == "#123" {
+            assert!(sent(&mut h).is_empty());
+        }
+    }
+    assert_eq!(sent_topbar(&mut h).custom_colors["text"], "#11131a");
+    assert!(shown(
+        &h,
+        "Low contrast: Text. Adjust the color or background."
+    ));
+}
+
+#[test]
+fn topbar_extended_readings_and_rules_survive_tab_changes() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = topbar_app(Default::default());
+    app.settings.as_mut().unwrap().topbar.enabled = true;
+    let mut h = drive(app);
+    click(&mut h, "Readings");
+    click(&mut h, "Show Network in the bar");
+    assert!(sent_topbar(&mut h).network);
+    click(&mut h, "Show Disk in the bar");
+    assert!(sent_topbar(&mut h).disk);
+    click(&mut h, "Fine tune");
+    click(&mut h, "Show dropdown details");
+    assert!(!sent_topbar(&mut h).details);
+    click(&mut h, "Alerts");
+    h.query_all_by_label("Use defaults").next().unwrap().click();
+    h.run_steps(4);
+    click(&mut h, "Custom");
+    assert_eq!(sent_topbar(&mut h).alert_rules["cpu"].warn_at, 80);
+    click(&mut h, "Custom");
+    click(&mut h, "Off");
+    let s = sent_topbar(&mut h);
+    assert!(!s.rule("cpu").enabled && s.rule("gpu").enabled);
+    assert!(s.network && s.disk && !s.details && s.alerts);
+    assert!(hako_core::topbar::validate(&s).is_ok());
+}
+
 fn clock_conflict() -> hako_core::topbar::TopbarStatus {
     hako_core::topbar::TopbarStatus {
         conflicts: vec![hako_core::topbar::TopbarConflict {
@@ -4042,6 +4129,28 @@ fn snapshot_topbar() {
         app
     };
     shoot_app("topbar", [1180.0, 980.0], app(), |_| {}, |_| {});
+    for (name, tab, width, layout) in [
+        ("topbar_custom", "Custom", 1180.0, "pulse"),
+        ("topbar_tune", "Fine tune", 1180.0, "segments"),
+        ("topbar_narrow", "Custom", 900.0, "meters"),
+    ] {
+        let mut sample = app();
+        let s = &mut sample.settings.as_mut().unwrap().topbar;
+        s.theme = "lagoon".into();
+        s.ai_plans = false;
+        s.layout = layout.into();
+        s.network = true;
+        shoot_app(
+            name,
+            [width, 960.0],
+            sample,
+            |_| {},
+            |h| {
+                use egui_kittest::kittest::Queryable;
+                h.get_by_label(tab).click();
+            },
+        );
+    }
     shoot_app(
         "topbar_readings",
         [1180.0, 980.0],
